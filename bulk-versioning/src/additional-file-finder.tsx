@@ -12,7 +12,7 @@ import { toast } from "sonner"
 import { DropZone } from "@/components/ui/drop-zone"
 import { type IdImport, idsFromFile, idsFromText } from "@/lib/record-ids"
 import { type CollectionInfo, listCollections, collectionRecordIds, downloadText } from "@/lib/rendition-cleanup"
-import { type FileRule, type Want, type CollectionRef, type SlimRecord, scanSlim, matchRecords, ruleIsEmpty, searchRecordIds, lookupCollection, createStaticCollection, addToCollection, matchesToCsv } from "@/lib/file-finder"
+import { type FileRule, type Want, type CollectionRef, type SlimRecord, scanSlim, matchRecords, ruleIsEmpty, searchRecordIds, lookupCollection, createStaticCollection, addToCollection, matchesToCsv, collectionUrl } from "@/lib/file-finder"
 import { FacetRow, StepMarker, stepCardClass, TYPE_LABEL, type StepState } from "@/rendition-cleanup"
 import { useClassificationSource, ClassificationSourcePicker } from "@/components/classification-source"
 import type { Api } from "@/lib/metadata-export"
@@ -641,9 +641,10 @@ export function AdditionalFileFinderPage() {
                 targetCol ? (
                   <div className="flex items-center gap-2 rounded-md border border-border px-3 py-2 max-w-xl">
                     <div className="min-w-0 flex-1">
-                      <div className="text-sm font-medium truncate">{targetCol.name}</div>
+                      <a href={collectionUrl(env, targetCol.id)} target="_blank" rel="noopener noreferrer" className="text-sm font-medium truncate block hover:underline underline-offset-2" title="Open the collection in Aprimo">{targetCol.name}</a>
                       <div className="text-xs text-muted-foreground truncate font-mono">{targetCol.id}</div>
                     </div>
+                    <a href={collectionUrl(env, targetCol.id)} target="_blank" rel="noopener noreferrer" className="text-muted-foreground hover:text-foreground shrink-0" title="Open the collection in Aprimo"><ExternalLink className="w-3.5 h-3.5" /></a>
                     <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => { setTargetCol(null); setResult(null) }} disabled={busy}>Change</Button>
                   </div>
                 ) : (
@@ -682,7 +683,8 @@ export function AdditionalFileFinderPage() {
               {adding && <Progress value={(adding.done / Math.max(1, adding.total)) * 100} className="h-1 max-w-xl" />}
               {result && (
                 <div className="text-xs flex flex-col gap-1">
-                  <span className="flex items-center gap-1 text-green-600"><CheckCircle2 className="w-3.5 h-3.5" /> {result.added.toLocaleString()} record{result.added === 1 ? "" : "s"} added to {result.collection.name}</span>
+                  <span className="flex items-center gap-1 text-green-600"><CheckCircle2 className="w-3.5 h-3.5" /> {result.added.toLocaleString()} record{result.added === 1 ? "" : "s"} added to <a href={collectionUrl(env, result.collection.id)} target="_blank" rel="noopener noreferrer" className="font-medium underline underline-offset-2">{result.collection.name}</a></span>
+                  <a href={collectionUrl(env, result.collection.id)} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 self-start rounded-md border border-border px-2.5 py-1 text-xs hover:bg-muted"><ExternalLink className="w-3.5 h-3.5" /> Open collection in Aprimo</a>
                   {result.failed.length > 0 && (
                     <details className="text-destructive">
                       <summary className="cursor-pointer flex items-center gap-1"><AlertCircle className="w-3.5 h-3.5" /> {result.failed.reduce((a, f) => a + f.ids.length, 0)} could not be added</summary>

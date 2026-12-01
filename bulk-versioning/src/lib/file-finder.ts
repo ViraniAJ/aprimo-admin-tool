@@ -129,6 +129,9 @@ export function classificationExpression(roots: ClassNode[], selected: Set<strin
 
 export interface CollectionRef { id: string; name: string; type: string }
 
+/** The collection's page in the DAM, e.g. https://tenant.dam.aprimo.com/dam/collections/b4cd14a4509347c485cab5130105ea0a. */
+export const collectionUrl = (environment: string, id: string) => `https://${environment}.dam.aprimo.com/dam/collections/${id.replace(/[-{}]/g, "").toLowerCase()}`
+
 /** Reads a collection by id (as pasted, with or without hyphens) to confirm it exists and is static. */
 export async function lookupCollection(client: AprimoClient, raw: string): Promise<CollectionRef> {
   const id = raw.trim().replace(/[{}]/g, "")
