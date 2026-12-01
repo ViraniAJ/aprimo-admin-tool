@@ -98,7 +98,7 @@ interface RawAdditional {
   isManual?: boolean
   tag?: string
 }
-interface RawRecord {
+export interface RawRecord {
   id: string
   title?: string | null
   _embedded?: {
@@ -182,7 +182,7 @@ export async function scanRecord(client: AprimoClient, recordId: string): Promis
   return toScan(r.data as unknown as RawRecord)
 }
 
-function toScan(rec: RawRecord): RecordScan {
+export function toScan(rec: RawRecord): RecordScan {
   const recordId = rec.id
   const v = rec._embedded?.masterfilelatestversion
   const fileId = rec._embedded?.masterfile?.id ?? null

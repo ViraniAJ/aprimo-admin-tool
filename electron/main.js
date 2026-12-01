@@ -63,7 +63,7 @@ ipcMain.handle("auth:getAccessToken", async () => {
 
 ipcMain.handle("auth:redirectUri", () => auth.REDIRECT_URI)
 
-// ── Export files (Metadata Export) ────────────────────────────────────
+// ── Export files (Metadata Export, Additional Files › Find records) ──
 // The renderer streams CSV text here page by page. It can only write to files
 // the user picked in a Save dialog (and that file's -partN siblings), which are
 // remembered so an interrupted export can be resumed after a restart.
@@ -78,8 +78,8 @@ function allow(p) {
   const list = [p, ...allowed().filter((x) => x !== p)].slice(0, 50)
   fs.writeFileSync(allowListFile(), JSON.stringify(list))
 }
-// A chosen file also covers its -part2, -part3… continuations and its -warnings.csv companion.
-const basePath = (p) => p.replace(/-(?:part\d+|warnings)(\.csv)$/i, "$1")
+// A chosen file also covers its -part2, -part3… continuations and its -warnings.csv / -unread.csv companions.
+const basePath = (p) => p.replace(/-(?:part\d+|warnings|unread)(\.csv)$/i, "$1")
 function assertAllowed(p) {
   if (typeof p !== "string" || !/\.csv$/i.test(p) || !allowed().includes(basePath(p))) throw new Error("That file was not chosen in a Save dialog")
 }

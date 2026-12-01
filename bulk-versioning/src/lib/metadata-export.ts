@@ -71,6 +71,10 @@ export interface Api {
   token: () => Promise<string>
   /** Requests per second; 0 = unpaced. */
   rate: number
+  /** DAM origin, e.g. https://tenant.dam.aprimo.com; defaults to the one built from environment. */
+  damOrigin?: string
+  /** Aprimo answered 401: returns a new token to retry with (the extension renews it), or throws. */
+  renew?: (retried: boolean) => Promise<string>
 }
 
 let nextSlot = 0
@@ -83,9 +87,10 @@ const sleep = (ms: number, signal?: AbortSignal) =>
 
 /** One API call with pacing and retries. Stops on abort without retrying. */
 export async function apiCall(api: Api, method: "GET" | "POST", path: string, opts: { query?: Record<string, string | number>; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal } = {}): Promise<any> {
-  const url = new URL(`https://${api.environment}.dam.aprimo.com/api/core/${path}`)
+  const url = new URL(`${api.damOrigin ?? `https://${api.environment}.dam.aprimo.com`}/api/core/${path}`)
   for (const [k, v] of Object.entries(opts.query ?? {})) url.searchParams.set(k, String(v))
   let lastErr: unknown
+  let renewed: string | null = null
   for (let attempt = 0; attempt < 7; attempt++) {
     if (api.rate > 0) {
       const now = Date.now()
@@ -99,7 +104,7 @@ export async function apiCall(api: Api, method: "GET" | "POST", path: string, op
         method,
         signal: opts.signal,
         headers: {
-          Authorization: `Bearer ${await api.token()}`,
+          Authorization: `Bearer ${renewed ?? (await api.token())}`,
           "API-VERSION": "1",
           Accept: "application/json",
           ...(opts.body !== undefined ? { "Content-Type": "application/json" } : {}),
@@ -119,6 +124,11 @@ export async function apiCall(api: Api, method: "GET" | "POST", path: string, op
     // A server exception (a JSON body naming one) is usually the same every time: retry it once, not for minutes.
     const serverException = res.status === 500 && /"exceptionType"/.test(text)
     if (serverException && attempt >= 1) throw new ApiError(msg, res.status)
+    if (res.status === 401 && api.renew) {
+      // A rejected token: ask for a new one and retry straight away; a second 401 is a real sign-in problem.
+      renewed = await api.renew(renewed != null)
+      continue
+    }
     if (res.status === 429 || res.status >= 500 || res.status === 401) {
       lastErr = new ApiError(msg, res.status)
       const ra = Number(res.headers.get("Retry-After"))

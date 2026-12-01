@@ -13,6 +13,8 @@ import { toast } from "sonner"
 import { formatBytes } from "@/lib/bulk-versioning"
 import { DropZone } from "@/components/ui/drop-zone"
 import { type IdImport, idsFromFile, idsFromText } from "@/lib/record-ids"
+import { searchRecordIds } from "@/lib/file-finder"
+import { useClassificationSource, ClassificationSourcePicker } from "@/components/classification-source"
 import { type CollectionInfo, type ExtraFile, type RecordScan, listCollections, collectionRecordIds, scanRecord, scanRecords, mapLimit, failedScan, removeAdditionalFiles, filesToCsv, downloadText } from "@/lib/rendition-cleanup"
 
 // Additional File Cleanup: pick a collection (or load record ids from a CSV/Excel file or a pasted list), scan the master file's latest version
@@ -22,12 +24,12 @@ import { type CollectionInfo, type ExtraFile, type RecordScan, listCollections, 
 // touched.
 
 type Outcome = "deleted" | "failed"
-type SourceMode = "collection" | "file"
+type SourceMode = "collection" | "classification" | "file"
 
 /** Records from a file are not capped at the collection limit, but a scan this size takes a while. */
 const MAX_FILE_IDS = 50_000
 
-const TYPE_LABEL: Record<string, string> = {
+export const TYPE_LABEL: Record<string, string> = {
   OriginalRendition: "Rendition",
   Crop: "Crop",
   Trim: "Trim",
@@ -49,6 +51,7 @@ export function RenditionCleanupPage() {
   const [collection, setCollection] = useState<CollectionInfo | null>(null)
 
   const [mode, setMode] = useState<SourceMode>("collection")
+  const classes = useClassificationSource(client, mode === "classification")
   const [idList, setIdList] = useState<(IdImport & { name: string }) | null>(null)
   const [idError, setIdError] = useState<string | null>(null)
   const [reading, setReading] = useState(false)
@@ -135,9 +138,9 @@ export function RenditionCleanupPage() {
     resetScan()
   }
 
-  const sourceReady = mode === "collection" ? !!collection : !!idList
-  const sourceName = mode === "collection" ? collection?.name ?? "" : idList?.name ?? ""
-  const sourceWhere = mode === "collection" ? "in the collection" : "in the list"
+  const sourceReady = mode === "collection" ? !!collection : mode === "classification" ? classes.ready : !!idList
+  const sourceName = mode === "collection" ? collection?.name ?? "" : mode === "classification" ? classes.label : idList?.name ?? ""
+  const sourceWhere = mode === "collection" ? "in the collection" : mode === "classification" ? "in the classification" : "in the list"
 
   async function scan() {
     if (!client || !sourceReady) return
@@ -148,9 +151,12 @@ export function RenditionCleanupPage() {
     setErrors(new Map())
     setScanning({ done: 0, total: 0 })
     try {
-      const { ids, capped } = mode === "collection" && collection ? await collectionRecordIds(client, collection.id) : { ids: idList?.ids ?? [], capped: false }
+      const { ids, capped } =
+        mode === "collection" && collection ? await collectionRecordIds(client, collection.id)
+        : mode === "classification" ? await searchRecordIds(client, classes.expression, MAX_FILE_IDS, (n, total) => setScanning({ done: 0, total: Math.min(total ?? n, MAX_FILE_IDS) }))
+        : { ids: idList?.ids ?? [], capped: false }
       if (!ids.length) {
-        setScanNote(mode === "collection" ? "This collection has no records, or none you can see." : "The list has no record ids.")
+        setScanNote(mode === "collection" ? "This collection has no records, or none you can see." : mode === "classification" ? "No records in the ticked classifications, or none you can see." : "The list has no record ids.")
         setScans([])
         return
       }
@@ -172,7 +178,7 @@ export function RenditionCleanupPage() {
     const byType = new Map<string, number>()
     for (const f of all) byType.set(f.type, (byType.get(f.type) ?? 0) + 1)
     const breakdown = Array.from(byType.entries()).sort((a, b) => b[1] - a[1]).map(([t, n]) => `${n} ${(TYPE_LABEL[t] ?? t).toLowerCase()}${n === 1 ? "" : "s"}`).join(", ")
-    setScanNote(`${results.length} record${results.length === 1 ? "" : "s"} ${sourceWhere} · ${results.length - failed} read · ${all.length} additional file${all.length === 1 ? "" : "s"}${breakdown ? ` (${breakdown})` : ""}${failed ? ` · ${failed} could not be read (retry below)` : ""}${capped ? " · stopped at 5000 records" : ""}`)
+    setScanNote(`${results.length} record${results.length === 1 ? "" : "s"} ${sourceWhere} · ${results.length - failed} read · ${all.length} additional file${all.length === 1 ? "" : "s"}${breakdown ? ` (${breakdown})` : ""}${failed ? ` · ${failed} could not be read (retry below)` : ""}${capped ? ` · stopped at ${mode === "classification" ? MAX_FILE_IDS.toLocaleString() : "5000"} records` : ""}`)
   }
 
   /** Re-reads only the records that failed last time and merges them in. */
@@ -300,7 +306,7 @@ export function RenditionCleanupPage() {
 
   function exportCsv(which: "selected" | "visible" | "log") {
     if (!sourceReady) return
-    const sourceLabel = mode === "collection" ? `collection: ${sourceName}` : `record ids: ${sourceName}`
+    const sourceLabel = mode === "collection" ? `collection: ${sourceName}` : mode === "classification" ? `classification: ${sourceName}` : `record ids: ${sourceName}`
     const env = connection?.environment ?? "aprimo"
     const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")
     if (which === "log") {
@@ -316,7 +322,7 @@ export function RenditionCleanupPage() {
   const step3: StepState = !scans || !allFiles.length ? "locked" : "active"
 
   return (
-    <div className="min-h-screen bg-background flex flex-col">
+    <div className="bg-background flex flex-col">
       <main className="flex-1 w-full px-6 py-6">
         <div>
           <p className="text-muted-foreground mb-8 max-w-3xl">
@@ -329,11 +335,11 @@ export function RenditionCleanupPage() {
               <CardHeader><CardTitle className="text-lg flex items-center gap-2"><StepMarker n={1} state={step1} /> Records</CardTitle></CardHeader>
               <CardContent className="flex flex-col gap-3">
                 <div className="inline-flex self-start rounded-md border border-border p-0.5 text-xs" role="tablist">
-                  {([["collection", "From a collection"], ["file", "From a file or list"]] as const).map(([k, l]) => (
+                  {([["collection", "From a collection"], ["classification", "From a classification"], ["file", "From a file or list"]] as const).map(([k, l]) => (
                     <button key={k} role="tab" aria-selected={mode === k} onClick={() => switchMode(k)} disabled={busy} className={`rounded px-3 py-1 transition-colors ${mode === k ? "bg-primary text-primary-foreground" : "hover:bg-muted"}`}>{l}</button>
                   ))}
                 </div>
-                {mode === "file" ? (
+                {mode === "classification" ? <ClassificationSourcePicker source={classes} onChange={resetScan} disabled={busy} /> : mode === "file" ? (
                   <>
                     <input ref={fileInput} type="file" accept=".csv,.tsv,.txt,.xlsx,.xlsm" className="hidden" onChange={(e) => { loadIdFile(e.target.files?.[0]); e.target.value = "" }} />
                     {idList ? (
@@ -418,12 +424,12 @@ export function RenditionCleanupPage() {
 
             {/* Step 2: scan */}
             <Card className={`flex flex-col ${stepCardClass(step2)}`} aria-disabled={step2 === "locked"}>
-              <CardHeader><CardTitle className="text-lg flex items-center gap-2"><StepMarker n={2} state={step2} /> Scan records{step2 === "locked" && <span className="text-xs font-normal text-muted-foreground">{mode === "collection" ? "Pick a collection first" : "Load record ids first"}</span>}</CardTitle></CardHeader>
+              <CardHeader><CardTitle className="text-lg flex items-center gap-2"><StepMarker n={2} state={step2} /> Scan records{step2 === "locked" && <span className="text-xs font-normal text-muted-foreground">{mode === "collection" ? "Pick a collection first" : mode === "classification" ? "Tick a classification first" : "Load record ids first"}</span>}</CardTitle></CardHeader>
               <CardContent className="flex flex-col gap-3 flex-1">
-                <p className="text-sm text-muted-foreground">Reads the records {mode === "collection" ? "in the collection" : "in your list"} in batches per request and lists the additional files on each master file&apos;s latest version, with type, label, size and whether a public link points at them. Nothing is changed.</p>
+                <p className="text-sm text-muted-foreground">Reads the records {mode === "collection" ? "in the collection" : mode === "classification" ? "in the ticked classifications" : "in your list"} in batches per request and lists the additional files on each master file&apos;s latest version, with type, label, size and whether a public link points at them. Nothing is changed.</p>
                 <div className="flex items-center gap-3">
                   <Button onClick={scan} disabled={!sourceReady || busy}>
-                    {scanning ? <><Loader2 className="w-4 h-4 animate-spin" /> Scanning…</> : <><RefreshCw className="w-4 h-4" /> {scans ? "Rescan" : mode === "collection" ? "Scan collection" : `Scan ${idList?.ids.length.toLocaleString() ?? ""} records`}</>}
+                    {scanning ? <><Loader2 className="w-4 h-4 animate-spin" /> Scanning…</> : <><RefreshCw className="w-4 h-4" /> {scans ? "Rescan" : mode === "collection" ? "Scan collection" : mode === "classification" ? "Scan classification" : `Scan ${idList?.ids.length.toLocaleString() ?? ""} records`}</>}
                   </Button>
                   {scanning && scanning.total > 0 && <span className="text-xs text-muted-foreground tabular-nums">{scanning.done} / {scanning.total} records</span>}
                 </div>
@@ -553,7 +559,7 @@ export function RenditionCleanupPage() {
                 <DialogDescription asChild>
                   <div className="space-y-2 text-sm">
                     <p>
-                      This deletes {selectedFiles.length} file{selectedFiles.length === 1 ? "" : "s"} ({formatBytes(selectedBytes)}) from {selectedRecords} record{selectedRecords === 1 ? "" : "s"} {mode === "collection" ? "in" : "from"} <strong>{sourceName}</strong> on <span className="font-mono">{connection?.environment}</span>. Master files and versions stay as they are.
+                      This deletes {selectedFiles.length} file{selectedFiles.length === 1 ? "" : "s"} ({formatBytes(selectedBytes)}) from {selectedRecords} record{selectedRecords === 1 ? "" : "s"} {mode === "file" ? "from" : "in"} <strong>{sourceName}</strong> on <span className="font-mono">{connection?.environment}</span>. Master files and versions stay as they are.
                     </p>
                     {linkedSelected > 0 && <p className="text-amber-600"><strong>{linkedSelected}</strong> of them have public links. Those links stop working once the file is gone.</p>}
                     <p>This cannot be undone from here. Renditions from presets can be regenerated in Aprimo; manually uploaded files cannot.</p>
@@ -573,7 +579,7 @@ export function RenditionCleanupPage() {
   )
 }
 
-function FacetRow({ label, items, active, onToggle, onClear, allLabel, disabled }: { label: string; items: ReadonlyArray<readonly [string, number, string]>; active: Set<string>; onToggle: (k: string) => void; onClear?: () => void; allLabel?: string; disabled?: boolean }) {
+export function FacetRow({ label, items, active, onToggle, onClear, allLabel, disabled }: { label: string; items: ReadonlyArray<readonly [string, number, string]>; active: Set<string>; onToggle: (k: string) => void; onClear?: () => void; allLabel?: string; disabled?: boolean }) {
   if (!items.length) return null
   const total = items.reduce((a, [, n]) => a + n, 0)
   return (

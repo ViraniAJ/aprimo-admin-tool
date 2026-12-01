@@ -12,8 +12,8 @@ contextBridge.exposeInMainWorld("aprimoAuth", {
   redirectUri: () => ipcRenderer.invoke("auth:redirectUri"),
 })
 
-// Metadata Export writes its CSV through the main process, only to files the
-// user picked in a Save dialog.
+// Metadata Export and Additional Files › Find records write their CSVs through
+// the main process, only to files the user picked in a Save dialog.
 contextBridge.exposeInMainWorld("exportFiles", {
   choose: (defaultName) => ipcRenderer.invoke("export:choose", defaultName),
   open: (path, resumeAt) => ipcRenderer.invoke("export:open", { path, resumeAt }),
