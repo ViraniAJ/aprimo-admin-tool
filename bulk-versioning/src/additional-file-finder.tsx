@@ -19,6 +19,7 @@ import type { Api } from "@/lib/metadata-export"
 import { type LargeSource, type StoredRule, countSource, collectionSource, readSample, SAMPLE } from "@/lib/large-find"
 import { canPickFiles } from "@/lib/browser-files"
 import { FindToFileCard, AddFromFileCard } from "@/large-find-cards"
+import { CollectionPicker } from "@/components/collection-picker"
 
 // Additional File Finder: scan records from a collection, a search or a list of ids, find the ones that have (or
 // are missing) an additional file of a given kind, such as a particular crop, then export them to CSV or add them
@@ -49,7 +50,6 @@ export function AdditionalFileFinderPage() {
 
   const [collections, setCollections] = useState<CollectionInfo[] | null>(null)
   const [colError, setColError] = useState<string | null>(null)
-  const [colQuery, setColQuery] = useState("")
   const [collection, setCollection] = useState<CollectionInfo | null>(null)
 
   const [mode, setMode] = useState<SourceMode>("all")
@@ -83,10 +83,7 @@ export function AdditionalFileFinderPage() {
   const [text, setText] = useState("")
 
   const [target, setTarget] = useState<Target>("existing")
-  const [targetQuery, setTargetQuery] = useState("")
   const [targetCol, setTargetCol] = useState<CollectionRef | null>(null)
-  const [pastedColId, setPastedColId] = useState("")
-  const [lookingUp, setLookingUp] = useState(false)
   const [targetError, setTargetError] = useState<string | null>(null)
   const [newName, setNewName] = useState("")
   const [newDescription, setNewDescription] = useState("")
@@ -134,17 +131,6 @@ export function AdditionalFileFinderPage() {
     else { autoScan.current = false; toast.error("The collection chosen in the other tab isn't in the list here.") }
   }, [collections])
 
-  const filteredCollections = useMemo(() => {
-    const q = colQuery.trim().toLowerCase()
-    const all = collections ?? []
-    return (q ? all.filter((c) => c.name.toLowerCase().includes(q) || c.description.toLowerCase().includes(q)) : all).slice(0, 50)
-  }, [collections, colQuery])
-
-  const staticTargets = useMemo(() => {
-    const q = targetQuery.trim().toLowerCase()
-    const all = (collections ?? []).filter((c) => c.type === "Static")
-    return (q ? all.filter((c) => c.name.toLowerCase().includes(q) || c.description.toLowerCase().includes(q)) : all).slice(0, 50)
-  }, [collections, targetQuery])
 
   // ── Source ─────────────────────────────────────────────────────────────────
   async function loadIdFile(file: File | undefined) {
@@ -379,19 +365,12 @@ export function AdditionalFileFinderPage() {
   }
 
   // ── Collection ─────────────────────────────────────────────────────────────
-  async function usePastedId() {
-    if (!client) return
-    setTargetError(null)
-    setLookingUp(true)
-    try {
-      const c = await lookupCollection(client, pastedColId)
-      if (c.type !== "Static") throw new Error(`"${c.name}" is a dynamic collection. Records can only be added to a static one.`)
-      setTargetCol(c)
-    } catch (e) {
-      setTargetError(e instanceof Error ? e.message : String(e))
-    } finally {
-      setLookingUp(false)
-    }
+
+  async function findCollection(id: string, staticOnly: boolean) {
+    if (!client) throw new Error("Not signed in")
+    const c = await lookupCollection(client, id)
+    if (staticOnly && c.type !== "Static") throw new Error(`"${c.name}" is a dynamic collection. Records can only be added to a static one.`)
+    return c
   }
 
   const targetReady = target === "existing" ? !!targetCol : !!newName.trim()
@@ -499,10 +478,6 @@ export function AdditionalFileFinderPage() {
                 )}
                 {mode === "collection" && (
                   <>
-                    <div className="relative">
-                      <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
-                      <Input className="pl-8" placeholder={collections ? `Search ${collections.length} collections…` : "Loading collections…"} value={colQuery} onChange={(e) => setColQuery(e.target.value)} disabled={!collections || busy} />
-                    </div>
                     {colError && <p className="text-xs text-destructive">{colError}</p>}
                     {collection ? (
                       <div className="flex items-center gap-2 rounded-md border border-border px-3 py-2">
@@ -513,7 +488,7 @@ export function AdditionalFileFinderPage() {
                         <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => { setCollection(null); resetScan() }} disabled={busy}>Change</Button>
                       </div>
                     ) : (
-                      <CollectionList items={filteredCollections} loaded={!!collections} more={!!collections && collections.length > 50 && filteredCollections.length === 50} onPick={(c) => { setCollection(c); resetScan() }} />
+                      <CollectionPicker collections={collections} disabled={busy} lookup={(id) => findCollection(id, false)} onPick={(c) => { setCollection({ id: c.id, name: c.name, type: c.type === "Dynamic" ? "Dynamic" : "Static", description: (c as { description?: string }).description ?? "" }); resetScan() }} />
                     )}
                   </>
                 )}
@@ -663,22 +638,8 @@ export function AdditionalFileFinderPage() {
                     <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => { setTargetCol(null); setResult(null) }} disabled={busy}>Change</Button>
                   </div>
                 ) : (
-                  <div className="grid gap-4 lg:grid-cols-2">
-                    <div className="flex flex-col gap-2">
-                      <div className="relative">
-                        <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
-                        <Input className="pl-8" placeholder={collections ? "Search static collections…" : "Loading collections…"} value={targetQuery} onChange={(e) => setTargetQuery(e.target.value)} disabled={!collections || busy} />
-                      </div>
-                      <CollectionList items={staticTargets} loaded={!!collections} more={staticTargets.length === 50} onPick={(c) => { setTargetCol({ id: c.id, name: c.name, type: c.type }); setResult(null) }} />
-                    </div>
-                    <div className="flex flex-col gap-2">
-                      <label className="text-xs text-muted-foreground">…or paste a collection id</label>
-                      <div className="flex gap-2">
-                        <Input className="font-mono text-xs" placeholder="e.g. 3f2a9c1e-…" value={pastedColId} onChange={(e) => { setPastedColId(e.target.value); setTargetError(null) }} disabled={busy} />
-                        <Button variant="outline" onClick={usePastedId} disabled={busy || lookingUp || !pastedColId.trim()}>{lookingUp ? <Loader2 className="w-4 h-4 animate-spin" /> : "Use"}</Button>
-                      </div>
-                      <p className="text-[11px] text-muted-foreground">Only static collections can take records. A dynamic collection is defined by a search, and Aprimo search can&apos;t test for additional files, so this tool can&apos;t make one.</p>
-                    </div>
+                  <div className="max-w-3xl">
+                    <CollectionPicker collections={collections} staticOnly disabled={busy} lookup={(id) => findCollection(id, true)} onPick={(c) => { setTargetCol({ id: c.id, name: c.name, type: c.type }); setResult(null) }} />
                   </div>
                 )
               ) : (
@@ -760,20 +721,3 @@ export function AdditionalFileFinderPage() {
   )
 }
 
-function CollectionList({ items, loaded, more, onPick }: { items: CollectionInfo[]; loaded: boolean; more: boolean; onPick: (c: CollectionInfo) => void }) {
-  return (
-    <div className="max-h-64 overflow-y-auto divide-y divide-border rounded-md border border-border">
-      {loaded && items.length === 0 && <div className="text-xs text-muted-foreground px-3 py-4">No collection matches.</div>}
-      {items.map((c) => (
-        <button key={c.id} onClick={() => onPick(c)} className="w-full text-left px-3 py-2 hover:bg-muted/60 flex items-center gap-2">
-          <span className="min-w-0 flex-1">
-            <span className="block text-sm truncate">{c.name}</span>
-            {c.description && <span className="block text-[11px] text-muted-foreground truncate">{c.description}</span>}
-          </span>
-          <Badge variant="outline" className="text-[10px] shrink-0">{c.type}</Badge>
-        </button>
-      ))}
-      {more && <div className="text-[11px] text-muted-foreground px-3 py-1.5">Showing the first 50; type to narrow.</div>}
-    </div>
-  )
-}

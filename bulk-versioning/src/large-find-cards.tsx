@@ -16,6 +16,7 @@ import { type LargeSource, type LargeCursor, type StoredRule, startLargeCursor, 
 import { type IdReadState, IdFileReader, fileSource, startIdRead } from "@/lib/id-file-reader"
 import { ADD_BATCH, createStaticCollection, lookupCollection, collectionUrl } from "@/lib/file-finder"
 import { StepMarker, stepCardClass, type StepState } from "@/rendition-cleanup"
+import { CollectionPicker } from "@/components/collection-picker"
 
 // Large environments, for Additional Files › Find records:
 //  - FindToFileCard reads every record in chunks, applies the rule and writes only the matches to a CSV in a folder
@@ -350,11 +351,7 @@ export function AddFromFileCard(props: {
   const [job, setJob] = useState<AddJob | null | undefined>(undefined)
   const [file, setFile] = useState<File | null>(null)
   const [target, setTarget] = useState<"existing" | "new">("new")
-  const [query, setQuery] = useState("")
   const [existing, setExisting] = useState<AddTarget | null>(null)
-  const [pasted, setPasted] = useState("")
-  const [lookingUp, setLookingUp] = useState(false)
-  const [targetError, setTargetError] = useState<string | null>(null)
   const [name, setName] = useState("")
   const [description, setDescription] = useState("")
   const [split, setSplit] = useState(true)
@@ -372,11 +369,6 @@ export function AddFromFileCard(props: {
     jobStore.get<AddJob>(addJobKey(environment)).then((j) => setJob(j ?? null), () => setJob(null))
   }, [environment])
 
-  const statics = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    const all = (props.collections ?? []).filter((c) => c.type === "Static")
-    return (q ? all.filter((c) => c.name.toLowerCase().includes(q) || c.description.toLowerCase().includes(q)) : all).slice(0, 50)
-  }, [props.collections, query])
 
   const everyN = Math.floor(Number(every.replace(/[,\s]/g, "")))
   const splitValid = !split || (everyN >= 1 && Number.isFinite(everyN))
@@ -384,19 +376,11 @@ export function AddFromFileCard(props: {
   const unfinished = job && !job.finishedAt ? job : null
   const sameFile = !!(unfinished && file && fileKeyOf(file) === unfinished.fileKey)
 
-  async function usePasted() {
-    if (!client) return
-    setTargetError(null)
-    setLookingUp(true)
-    try {
-      const c = await lookupCollection(client, pasted)
-      if (c.type !== "Static") throw new Error(`"${c.name}" is a dynamic collection. Records can only be added to a static one.`)
-      setExisting({ kind: "existing", id: c.id, name: c.name })
-    } catch (e) {
-      setTargetError(e instanceof Error ? e.message : String(e))
-    } finally {
-      setLookingUp(false)
-    }
+  async function findStatic(id: string) {
+    if (!client) throw new Error("Not signed in")
+    const c = await lookupCollection(client, id)
+    if (c.type !== "Static") throw new Error(`"${c.name}" is a dynamic collection. Records can only be added to a static one.`)
+    return c
   }
 
   async function startNew() {
@@ -521,7 +505,7 @@ export function AddFromFileCard(props: {
           <>
             <div className="inline-flex self-start rounded-md border border-border p-0.5 text-xs" role="tablist">
               {([["new", "New collection"], ["existing", "Existing collection"]] as const).map(([k, l]) => (
-                <button key={k} role="tab" aria-selected={target === k} onClick={() => { setTarget(k); setTargetError(null) }} className={`rounded px-3 py-1 transition-colors ${target === k ? "bg-primary text-primary-foreground" : "hover:bg-muted"}`}>{l}</button>
+                <button key={k} role="tab" aria-selected={target === k} onClick={() => setTarget(k)} className={`rounded px-3 py-1 transition-colors ${target === k ? "bg-primary text-primary-foreground" : "hover:bg-muted"}`}>{l}</button>
               ))}
             </div>
             {target === "new" ? (
@@ -544,32 +528,10 @@ export function AddFromFileCard(props: {
                 <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setExisting(null)}>Change</Button>
               </div>
             ) : (
-              <div className="grid gap-4 lg:grid-cols-2">
-                <div className="flex flex-col gap-2">
-                  <div className="relative">
-                    <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
-                    <Input className="pl-8" placeholder={props.collections ? "Search static collections…" : "Loading collections…"} value={query} onChange={(e) => setQuery(e.target.value)} disabled={!props.collections} />
-                  </div>
-                  <div className="max-h-64 overflow-y-auto divide-y divide-border rounded-md border border-border">
-                    {props.collections && statics.length === 0 && <div className="text-xs text-muted-foreground px-3 py-4">No collection matches.</div>}
-                    {statics.map((c) => (
-                      <button key={c.id} onClick={() => setExisting({ kind: "existing", id: c.id, name: c.name })} className="w-full text-left px-3 py-2 hover:bg-muted/60 flex items-center gap-2">
-                        <span className="min-w-0 flex-1"><span className="block text-sm truncate">{c.name}</span>{c.description && <span className="block text-[11px] text-muted-foreground truncate">{c.description}</span>}</span>
-                        <Badge variant="outline" className="text-[10px] shrink-0">{c.type}</Badge>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div className="flex flex-col gap-2">
-                  <label className="text-xs text-muted-foreground">…or paste a collection id</label>
-                  <div className="flex gap-2">
-                    <Input className="font-mono text-xs" placeholder="e.g. 3f2a9c1e-…" value={pasted} onChange={(e) => { setPasted(e.target.value); setTargetError(null) }} />
-                    <Button variant="outline" onClick={usePasted} disabled={lookingUp || !pasted.trim()}>{lookingUp ? <Loader2 className="w-4 h-4 animate-spin" /> : "Use"}</Button>
-                  </div>
-                </div>
+              <div className="max-w-3xl">
+                <CollectionPicker collections={props.collections} staticOnly disabled={running} lookup={findStatic} onPick={(c) => setExisting({ kind: "existing", id: c.id, name: c.name })} />
               </div>
             )}
-            {targetError && <p className="text-xs text-destructive">{targetError}</p>}
             {error && <p className="text-xs text-destructive">{error}</p>}
             <div>
               <Button onClick={() => setConfirm(true)} disabled={!file || !targetReady || !client || job === undefined}>
