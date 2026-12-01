@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react"
-import { Loader2, Search, RefreshCw, Square, CheckCircle2, AlertCircle, ExternalLink, Download, FileSpreadsheet, FolderOpen, FolderPlus, ListPlus, ChevronDown, ChevronRight } from "lucide-react"
+import { Loader2, Search, RefreshCw, Square, CheckCircle2, AlertCircle, ExternalLink, Download, FileSpreadsheet, FolderOpen, FolderPlus, ListPlus, ChevronDown, ChevronUp } from "lucide-react"
 import { useAprimo } from "@/aprimo"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -34,6 +34,9 @@ type Target = "existing" | "new"
  * labels), so this many fits in a tab; the limit is a safety net, not an Aprimo limit.
  */
 const MAX_RECORDS = 500_000
+/** Matching records shown in step 3 before "Show all", and the most shown after it. */
+const PREVIEW_ROWS = 10
+const MAX_SHOWN = 500
 /** How often the results on screen catch up with the scan. */
 const REFRESH_MS = 750
 /**
@@ -76,7 +79,7 @@ export function AdditionalFileFinderPage() {
   const autoScan = useRef(false)
 
   const [want, setWant] = useState<Want>("has")
-  /** The matches table in step 3 can run to 500 rows: collapsed until asked for. */
+  /** Step 3's table shows the first PREVIEW_ROWS matches until expanded (then up to MAX_SHOWN). */
   const [showMatches, setShowMatches] = useState(false)
   const [types, setTypes] = useState<Set<string>>(new Set(["Crop"]))
   const [labels, setLabels] = useState<Set<string>>(new Set())
@@ -558,17 +561,6 @@ export function AdditionalFileFinderPage() {
                     {unread > 0 && <span className="text-amber-600"> {unread} record{unread === 1 ? "" : "s"} could not be read and {unread === 1 ? "is" : "are"} left out.</span>}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setShowMatches((v) => !v)}
-                  aria-expanded={showMatches}
-                  className="w-full flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium hover:bg-muted/40 transition-colors"
-                >
-                  {showMatches ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
-                  {showMatches ? "Hide" : "Show"} the {matches.length.toLocaleString()} matching record{matches.length === 1 ? "" : "s"}{!showMatches && matches.length > 500 ? " (first 500)" : ""}
-                </button>
-                {showMatches && (
-                  <>
                   <Table>
                     <TableHeader>
                       <TableRow>
@@ -579,7 +571,7 @@ export function AdditionalFileFinderPage() {
                     </TableHeader>
                     <TableBody>
                       {matches.length === 0 && <TableRow><TableCell colSpan={3} className="text-center text-sm text-muted-foreground py-6">No record matches.</TableCell></TableRow>}
-                      {matches.slice(0, 500).map(({ scan: r, matching }) => {
+                      {matches.slice(0, showMatches ? MAX_SHOWN : PREVIEW_ROWS).map(({ scan: r, matching }) => {
                         const shown = want === "has" ? matching : r.files
                         return (
                           <TableRow key={r.recordId}>
@@ -604,10 +596,18 @@ export function AdditionalFileFinderPage() {
                           </TableRow>
                         )
                       })}
-                      {matches.length > 500 && <TableRow><TableCell colSpan={3} className="text-center text-xs text-muted-foreground py-3">Showing the first 500 of {matches.length.toLocaleString()}. {large ? "The chunked find (step 4) covers every record." : "The export and the collection include all of them."}</TableCell></TableRow>}
+                      {showMatches && matches.length > MAX_SHOWN && <TableRow><TableCell colSpan={3} className="text-center text-xs text-muted-foreground py-3">Showing the first {MAX_SHOWN} of {matches.length.toLocaleString()}. {large ? "The chunked find (step 4) covers every record." : "The export and the collection include all of them."}</TableCell></TableRow>}
                     </TableBody>
                   </Table>
-                  </>
+                {matches.length > PREVIEW_ROWS && (
+                  <button
+                    type="button"
+                    onClick={() => setShowMatches((v) => !v)}
+                    aria-expanded={showMatches}
+                    className="w-full flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-medium border-t border-border hover:bg-muted/40 transition-colors"
+                  >
+                    {showMatches ? <><ChevronUp className="w-4 h-4" /> Show fewer</> : <><ChevronDown className="w-4 h-4" /> {matches.length > MAX_SHOWN ? `Show ${MAX_SHOWN.toLocaleString()} of ${matches.length.toLocaleString()}` : `Show all ${matches.length.toLocaleString()}`} <span className="font-normal text-muted-foreground">· showing {PREVIEW_ROWS}</span></>}
+                  </button>
                 )}
               </CardContent>
             </Card>
