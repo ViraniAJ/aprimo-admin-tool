@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react"
-import { Loader2, Search, RefreshCw, Square, CheckCircle2, AlertCircle, ExternalLink, Download, FileSpreadsheet, FolderOpen, FolderPlus, ListPlus } from "lucide-react"
+import { Loader2, Search, RefreshCw, Square, CheckCircle2, AlertCircle, ExternalLink, Download, FileSpreadsheet, FolderOpen, FolderPlus, ListPlus, ChevronDown, ChevronRight } from "lucide-react"
 import { useAprimo } from "@/aprimo"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -76,6 +76,8 @@ export function AdditionalFileFinderPage() {
   const autoScan = useRef(false)
 
   const [want, setWant] = useState<Want>("has")
+  /** The matches table in step 3 can run to 500 rows: collapsed until asked for. */
+  const [showMatches, setShowMatches] = useState(false)
   const [types, setTypes] = useState<Set<string>>(new Set(["Crop"]))
   const [labels, setLabels] = useState<Set<string>>(new Set())
   const [text, setText] = useState("")
@@ -581,44 +583,57 @@ export function AdditionalFileFinderPage() {
                     {unread > 0 && <span className="text-amber-600"> {unread} record{unread === 1 ? "" : "s"} could not be read and {unread === 1 ? "is" : "are"} left out.</span>}
                   </p>
                 </div>
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Record</TableHead>
-                      <TableHead>{want === "has" ? "Matching files" : "Additional files it has"}</TableHead>
-                      <TableHead className="text-right w-[90px]">All files</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {matches.length === 0 && <TableRow><TableCell colSpan={3} className="text-center text-sm text-muted-foreground py-6">No record matches.</TableCell></TableRow>}
-                    {matches.slice(0, 500).map(({ scan: r, matching }) => {
-                      const shown = want === "has" ? matching : r.files
-                      return (
-                        <TableRow key={r.recordId}>
-                          <TableCell className="align-top">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <div className="min-w-0">
-                                <a href={damUrl(r.recordId)} target="_blank" rel="noopener noreferrer" className="text-xs font-medium truncate block hover:underline underline-offset-2">{r.title || r.masterFileName || r.recordId}</a>
-                                <div className="text-[11px] text-muted-foreground truncate">{r.masterFileName || (r.hasMaster ? "" : "No master file")}</div>
+                <button
+                  type="button"
+                  onClick={() => setShowMatches((v) => !v)}
+                  aria-expanded={showMatches}
+                  className="w-full flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium hover:bg-muted/40 transition-colors"
+                >
+                  {showMatches ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+                  {showMatches ? "Hide" : "Show"} the {matches.length.toLocaleString()} matching record{matches.length === 1 ? "" : "s"}{!showMatches && matches.length > 500 ? " (first 500)" : ""}
+                </button>
+                {showMatches && (
+                  <>
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Record</TableHead>
+                        <TableHead>{want === "has" ? "Matching files" : "Additional files it has"}</TableHead>
+                        <TableHead className="text-right w-[90px]">All files</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {matches.length === 0 && <TableRow><TableCell colSpan={3} className="text-center text-sm text-muted-foreground py-6">No record matches.</TableCell></TableRow>}
+                      {matches.slice(0, 500).map(({ scan: r, matching }) => {
+                        const shown = want === "has" ? matching : r.files
+                        return (
+                          <TableRow key={r.recordId}>
+                            <TableCell className="align-top">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <div className="min-w-0">
+                                  <a href={damUrl(r.recordId)} target="_blank" rel="noopener noreferrer" className="text-xs font-medium truncate block hover:underline underline-offset-2">{r.title || r.masterFileName || r.recordId}</a>
+                                  <div className="text-[11px] text-muted-foreground truncate">{r.masterFileName || (r.hasMaster ? "" : "No master file")}</div>
+                                </div>
+                                <a href={damUrl(r.recordId)} target="_blank" rel="noopener noreferrer" className="text-muted-foreground hover:text-foreground shrink-0" title="Open in Aprimo"><ExternalLink className="w-3.5 h-3.5" /></a>
                               </div>
-                              <a href={damUrl(r.recordId)} target="_blank" rel="noopener noreferrer" className="text-muted-foreground hover:text-foreground shrink-0" title="Open in Aprimo"><ExternalLink className="w-3.5 h-3.5" /></a>
-                            </div>
-                          </TableCell>
-                          <TableCell className="align-top">
-                            {shown.length === 0 ? <span className="text-xs text-muted-foreground">None</span> : (
-                              <div className="flex flex-wrap gap-1">
-                                {shown.slice(0, 8).map((f, i) => <Badge key={i} variant="outline" className="text-[10px] font-normal">{f.label || f.fileName || "(unnamed)"} · {TYPE_LABEL[f.type] ?? f.type}</Badge>)}
-                                {shown.length > 8 && <span className="text-[11px] text-muted-foreground">+{shown.length - 8} more</span>}
-                              </div>
-                            )}
-                          </TableCell>
-                          <TableCell className="align-top text-right text-xs tabular-nums">{r.files.length}</TableCell>
-                        </TableRow>
-                      )
-                    })}
-                    {matches.length > 500 && <TableRow><TableCell colSpan={3} className="text-center text-xs text-muted-foreground py-3">Showing the first 500 of {matches.length.toLocaleString()}. {large ? "The chunked find (step 4) covers every record." : "The export and the collection include all of them."}</TableCell></TableRow>}
-                  </TableBody>
-                </Table>
+                            </TableCell>
+                            <TableCell className="align-top">
+                              {shown.length === 0 ? <span className="text-xs text-muted-foreground">None</span> : (
+                                <div className="flex flex-wrap gap-1">
+                                  {shown.slice(0, 8).map((f, i) => <Badge key={i} variant="outline" className="text-[10px] font-normal">{f.label || f.fileName || "(unnamed)"} · {TYPE_LABEL[f.type] ?? f.type}</Badge>)}
+                                  {shown.length > 8 && <span className="text-[11px] text-muted-foreground">+{shown.length - 8} more</span>}
+                                </div>
+                              )}
+                            </TableCell>
+                            <TableCell className="align-top text-right text-xs tabular-nums">{r.files.length}</TableCell>
+                          </TableRow>
+                        )
+                      })}
+                      {matches.length > 500 && <TableRow><TableCell colSpan={3} className="text-center text-xs text-muted-foreground py-3">Showing the first 500 of {matches.length.toLocaleString()}. {large ? "The chunked find (step 4) covers every record." : "The export and the collection include all of them."}</TableCell></TableRow>}
+                    </TableBody>
+                  </Table>
+                  </>
+                )}
               </CardContent>
             </Card>
           ) : (
