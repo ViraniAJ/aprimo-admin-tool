@@ -1,6 +1,6 @@
 {
   "name": "aprimo-admin-tools",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "description": "Standalone desktop admin tools for Aprimo — classifications exporter, data model explorer, bulk versioning, and more.",
   "main": "electron/main.js",
   "author": "",

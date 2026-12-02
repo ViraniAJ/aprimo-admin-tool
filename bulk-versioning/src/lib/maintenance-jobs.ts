@@ -1,9 +1,13 @@
 import { type Api, ApiError, apiCall } from "@/lib/metadata-export"
 import type { TagSpec, TagMode } from "@/lib/record-tags"
 
-// Bulk maintenance jobs (Aprimo DAM REST API, POST /api/core/maintenancejobs with type "BulkRecord"): one request
-// hands Aprimo a list of record ids and the actions to run on each, and Aprimo works through them on its own job
-// queue. This is how the DAM's own bulk actions run, and far lighter than one record update per request.
+// Maintenance jobs for many records (Aprimo DAM REST API, POST /api/core/maintenancejobs): one request hands Aprimo
+// up to JOB_SIZE records and the actions to run on each, and Aprimo works through them on its own job queue. Far
+// lighter than one record update per request.
+// - Job type "Record" with one target per record is what the DAM's own maintenance dialog sends ("Maintenance on N
+//   record(s)"), and it takes every action. "BulkRecord" (one target holding all the ids) supports only some
+//   actions: ps3 refused CreatePresetCrops with "BulkRecordMaintenanceJob not supported by maintenance action
+//   CreatePresetCropsAction". So Record comes first, and the run switches type if Aprimo says one isn't supported.
 //
 // - Used for tags (OverwriteField / AppendToField / RemoveFromField, ClassifyRecord / UnclassifyRecord) and for
 //   the "Run a maintenance job" tab (CreatePresetCrops, CreateRenditions, CreatePublicLinks, DeletePublicLinks).
@@ -14,6 +18,9 @@ import type { TagSpec, TagMode } from "@/lib/record-tags"
 // Shapes are from Aprimo's published OpenAPI spec (developers.aprimo.com, DAM OpenAPI specification).
 
 export const JOB_SIZE = 500
+export type JobType = "Record" | "BulkRecord"
+/** Aprimo turned the job type down for this action ("… not supported by maintenance action …"). */
+export const typeNotSupported = (e: unknown) => /not supported/i.test(e instanceof Error ? e.message : String(e))
 
 export type MaintenanceOp =
   /** `presets`: the chosen crop presets' definitions, as the DAM sends them (see presets.ts › cropDefinition). */
@@ -62,10 +69,11 @@ export function tagActions(t: TagSpec, mode: TagMode): JobAction[] {
   return [{ action: "AppendToField", parameters: { fieldId: f.id, value: item, ...lang } }]
 }
 
-/** Creates a BulkRecord maintenance job; returns its id. Throws ApiError (with the status) when Aprimo refuses. */
-export async function createBulkJob(api: Api, recordIds: string[], actions: JobAction[], title: string, signal?: AbortSignal): Promise<string> {
+/** Creates a maintenance job on the records; returns its id. Throws ApiError (with the status) when Aprimo refuses. */
+export async function createBulkJob(api: Api, recordIds: string[], actions: JobAction[], title: string, type: JobType = "Record", signal?: AbortSignal): Promise<string> {
+  const targets = type === "Record" ? recordIds.map((recordId) => ({ recordId })) : [{ recordIds }]
   const res = await apiCall(api, "POST", "maintenancejobs", {
-    body: { type: "BulkRecord", targets: [{ recordIds }], actions, title, disableNotification: true, priority: "Medium" },
+    body: { type, targets, actions, title, disableNotification: true, priority: "Medium" },
     signal,
   })
   const id = res?.id ?? res?._links?.self?.href?.split("/").pop()

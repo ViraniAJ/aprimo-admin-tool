@@ -20,7 +20,7 @@ import { StepMarker, stepCardClass, type StepState } from "@/rendition-cleanup"
 import { CollectionPicker } from "@/components/collection-picker"
 import { RefreshButton, countNew } from "@/components/refresh-button"
 import { type PresetList, loadRenditionPresets, loadCropPresets, cropDefinition } from "@/lib/presets"
-import { type MaintenanceOp, type SubmittedJob, type PublicLinkPresetType, JOB_SIZE, createBulkJob, readJob, jobFailures, jobDone, refused, tagActions, opActions, describeOp } from "@/lib/maintenance-jobs"
+import { type MaintenanceOp, type SubmittedJob, type PublicLinkPresetType, type JobType, typeNotSupported, JOB_SIZE, createBulkJob, readJob, jobFailures, jobDone, refused, tagActions, opActions, describeOp } from "@/lib/maintenance-jobs"
 
 // Additional Files › Find records, the last step: what to do with the records found.
 //  - Add to a collection: static collections of at most 5,000 records (Aprimo's limit), in numbered parts when
@@ -60,6 +60,9 @@ interface JobsState {
   jobs?: SubmittedJob[]
   /** Every record has been sent in a job; what's left is following the jobs to the end. */
   submitted?: boolean
+  /** The maintenance job type in use ("Record" unless Aprimo said it doesn't support the action), and those tried. */
+  jobType?: JobType
+  triedTypes?: JobType[]
 }
 export interface TagJob extends JobBase, JobsState {
   kind: "tag"; tag: TagSpec; mode: TagMode; changed: number; unchanged: number; replaced: number
@@ -273,6 +276,11 @@ export function RecordsActions(props: {
     setRunning(start.kind)
     stopRef.current = false
     rate.reset()
+    // Nothing sent yet (a new run, or one Aprimo refused): start again from the default job type and preset form.
+    if (usesJobs(start) && !asBulk(start).jobs?.length) {
+      const b = asBulk(start)
+      start = { ...b, jobType: undefined, triedTypes: [], ...(b.kind === "maintenance" && b.op.action === "CreatePresetCrops" ? { op: { ...b.op, presetsAsText: false } } : {}) } as Job
+    }
     let cur: Job = start
     const save = async (j: Job) => { cur = j; await store(j) }
     try {
@@ -298,13 +306,21 @@ export function RecordsActions(props: {
           if (batch.ids.length) {
             const actions = bj.kind === "tag" ? tagActions(bj.tag, bj.mode) : opActions(bj.op)
             const title = `Aprimo Builder Tools: ${bj.kind === "tag" ? `${bj.mode === "add" ? "tag" : "untag"} ${describeTag(bj.tag)}` : describeOp(bj.op)}`
+            const type: JobType = bj.jobType ?? "Record"
             try {
-              id = await createBulkJob(api, batch.ids, actions, title)
+              id = await createBulkJob(api, batch.ids, actions, title, type)
             } catch (e) {
+              // This job type doesn't take the action: try the other type once, from the same place in the list.
+              const other: JobType = type === "Record" ? "BulkRecord" : "Record"
+              if (refused(e) && typeNotSupported(e) && !bj.jobs?.length && !(bj.triedTypes ?? []).includes(other)) {
+                await save({ ...bj, jobType: other, triedTypes: [...(bj.triedTypes ?? []), type] })
+                reader = new IdFileReader(fileSource(blob), cur.read)
+                continue
+              }
               // Aprimo won't take a bulk tag job (no right to create maintenance jobs, an action it doesn't know):
               // tag one record at a time instead, from the same place in the list.
               // Crop presets: Aprimo's spec doesn't show their shape; if the list form is refused, try it as text once.
-              if (bj.kind === "maintenance" && bj.op.action === "CreatePresetCrops" && !bj.op.presetsAsText && refused(e) && !bj.jobs?.length) {
+              if (bj.kind === "maintenance" && bj.op.action === "CreatePresetCrops" && !bj.op.presetsAsText && refused(e) && !typeNotSupported(e) && !bj.jobs?.length) {
                 await save({ ...bj, op: { ...bj.op, presetsAsText: true } })
                 reader = new IdFileReader(fileSource(blob), cur.read)
                 continue
