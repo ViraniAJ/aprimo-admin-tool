@@ -11,7 +11,7 @@ import { type Api, type LanguageInfo, loadLanguages } from "@/lib/metadata-expor
 import type { CollectionInfo } from "@/lib/rendition-cleanup"
 import { jobStore } from "@/lib/job-store"
 import { countSource } from "@/lib/large-find"
-import { type IdReadState, IdFileReader, fileSource, startIdRead } from "@/lib/id-file-reader"
+import { type IdReadState, IdFileReader, fileSource, startIdRead, countIdsInFile } from "@/lib/id-file-reader"
 import { lookupCollection, collectionUrl } from "@/lib/file-finder"
 import { type FillState, type FillBase, COLLECTION_MAX, ADD_BATCH, CollectionFiller, newFill, describePlan, collectionIds, partName } from "@/lib/collection-parts"
 import { type TagField, type TagSpec, type TagMode, TAG_BATCH, loadTagFields, tagBatch, describeTag, tagSearch, sampleExisting } from "@/lib/record-tags"
@@ -82,6 +82,8 @@ const usesJobs = (j: Job): boolean => j.kind === "maintenance" || (j.kind === "t
 const asBulk = (j: Job) => j as TagJob | MaintJob
 const KINDS: Kind[] = ["collection", "tag", "maintenance"]
 const fileKeyOf = (f: File) => `${f.name}|${f.size}|${f.lastModified}`
+/** A maintenance job's page in the DAM (System › Jobs), e.g. https://ps3.dam.aprimo.com/System/Jobs/~c748761e…. */
+const jobUrl = (environment: string, id: string) => `https://${environment}.dam.aprimo.com/System/Jobs/~${id.replace(/[-{}]/g, "").toLowerCase()}`
 const idsBlob = (ids: string[]) => new Blob([`record_id\r\n${ids.join("\r\n")}\r\n`], { type: "text/csv" })
 const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`
 
@@ -140,18 +142,7 @@ function useLeaveWarning(active: boolean) {
   }, [active])
 }
 
-/** Counts the record ids in a file (a quick local read). */
-async function countIds(f: Blob): Promise<{ ids: number; invalid: number }> {
-  const reader = new IdFileReader(fileSource(f), startIdRead())
-  let ids = 0
-  let invalid = 0
-  for (;;) {
-    const b = await reader.next(20_000)
-    ids += b.ids.length
-    invalid += b.invalid
-    if (b.done) return { ids, invalid }
-  }
-}
+const countIds = countIdsInFile
 
 async function firstIds(f: Blob, n: number): Promise<string[]> {
   return (await new IdFileReader(fileSource(f), startIdRead()).next(n)).ids
@@ -186,6 +177,8 @@ export function RecordsActions(props: {
   initialFile?: File | null
   /** Shown before a file is chosen, e.g. where the file handed over from another tool was saved. */
   fileHint?: React.ReactNode
+  /** The page chooses the file (initialFile) itself: no picker here. */
+  hideFilePicker?: boolean
 }) {
   const { client, api, environment, input } = props
   const from = input.kind
@@ -412,7 +405,7 @@ export function RecordsActions(props: {
       <CardContent className="flex flex-col gap-3">
         <div className="text-sm text-muted-foreground max-w-3xl">{props.intro}</div>
 
-        {input.kind === "file" && (
+        {input.kind === "file" && !props.hideFilePicker && (
           <>
             <input ref={fileInput} type="file" accept=".csv,.tsv,.txt" className="hidden" onChange={(e) => { chooseFile(e.target.files?.[0] ?? null); e.target.value = "" }} />
             <div className="flex items-center gap-2 max-w-3xl">
@@ -529,11 +522,14 @@ function JobPanel({ job, running, perMin, canResume, error, api, onPause, onResu
       {bulk && !finished && <p className="text-muted-foreground">Aprimo runs these as maintenance jobs on its own queue. Pause, or closing this page, only stops the sending and the progress checks: jobs already sent carry on. They also show in Job Log Search.</p>}
       {job.kind === "tag" && job.fallback && <p className="text-amber-700 dark:text-amber-400">Aprimo didn&apos;t accept a bulk job ({job.fallback}), so this run updates one record at a time.</p>}
       {bulk && sentJobs.length > 0 && (
-        <details>
+        <details open={sentJobs.length <= 5}>
           <summary className="cursor-pointer text-muted-foreground">Jobs in Aprimo ({sentJobs.length})</summary>
           <ul className="mt-1 space-y-0.5 tabular-nums">
             {sentJobs.map((x, i) => (
-              <li key={x.id} className={x.failed ? "text-destructive" : ""}>Job {i + 1}: {plural(x.count, "record")} · {x.status}{x.failed ? ` · ${x.failed.toLocaleString()} failed` : ""} <span className="font-mono text-muted-foreground">{x.id}</span></li>
+              <li key={x.id} className={x.failed ? "text-destructive" : ""}>
+                Job {i + 1}: {plural(x.count, "record")} · {x.status}{x.failed ? ` · ${x.failed.toLocaleString()} failed` : ""}{" "}
+                <a href={jobUrl(job.environment, x.id)} target="_blank" rel="noopener noreferrer" className="font-mono underline underline-offset-2 hover:text-foreground" title="Open the job in Aprimo (System › Jobs)">{x.id}<ExternalLink className="inline w-3 h-3 ml-0.5 -mt-0.5" /></a>
+              </li>
             ))}
           </ul>
         </details>

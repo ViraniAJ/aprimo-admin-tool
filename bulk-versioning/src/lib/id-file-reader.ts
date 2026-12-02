@@ -185,3 +185,16 @@ export class IdFileReader {
     }
   }
 }
+
+/** Counts the record ids in a file (a quick local read, a slice at a time). */
+export async function countIdsInFile(file: Blob): Promise<{ ids: number; invalid: number }> {
+  const reader = new IdFileReader(fileSource(file), startIdRead())
+  let ids = 0
+  let invalid = 0
+  for (;;) {
+    const b = await reader.next(20_000)
+    ids += b.ids.length
+    invalid += b.invalid
+    if (b.done) return { ids, invalid }
+  }
+}
