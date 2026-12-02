@@ -19,6 +19,7 @@ import { useClassificationSource } from "@/components/classification-source"
 import { StepMarker, stepCardClass, type StepState } from "@/rendition-cleanup"
 import { CollectionPicker } from "@/components/collection-picker"
 import { RefreshButton, countNew } from "@/components/refresh-button"
+import { type PresetList, loadRenditionPresets, loadCropPresets } from "@/lib/presets"
 import { type MaintenanceOp, type SubmittedJob, type PublicLinkPresetType, JOB_SIZE, createBulkJob, readJob, jobFailures, jobDone, refused, tagActions, opActions, describeOp } from "@/lib/maintenance-jobs"
 
 // Additional Files › Find records, the last step: what to do with the records found.
@@ -695,14 +696,24 @@ const MAINT_ACTIONS: Array<{ action: MaintenanceOp["action"]; label: string; not
 ]
 const PRESET_TYPES: Array<[PublicLinkPresetType, string]> = [["All", "All presets"], ["OriginalFile", "Original file"], ["Crop", "A crop preset"], ["Rendition", "A rendition preset"], ["AdaptiveStreaming", "Adaptive streaming"]]
 
-function MaintenanceForm({ client, environment, total, hasInput, busy, onStart }: FormProps) {
+function MaintenanceForm({ client, api, environment, total, hasInput, busy, onStart }: FormProps) {
   const [action, setAction] = useState<MaintenanceOp["action"]>("CreatePresetCrops")
   const [presets, setPresets] = useState("")
+  const [picked, setPicked] = useState<Set<string>>(new Set())
   const [presetType, setPresetType] = useState<PublicLinkPresetType>("All")
   const [presetName, setPresetName] = useState("")
   const [confirm, setConfirm] = useState(false)
+  // The tenant's presets, read the first time they're needed.
+  const [renditionList, setRenditionList] = useState<PresetList | null>(null)
+  const [cropList, setCropList] = useState<PresetList | null>(null)
+  const wantRenditions = action === "CreateRenditions" || ((action === "CreatePublicLinks" || action === "DeletePublicLinks") && presetType === "Rendition")
+  const wantCrops = (action === "CreatePublicLinks" || action === "DeletePublicLinks") && presetType === "Crop"
+  useEffect(() => { if (wantRenditions && !renditionList && client) loadRenditionPresets(api).then(setRenditionList) }, [wantRenditions, renditionList, client, api])
+  useEffect(() => { if (wantCrops && !cropList && client) loadCropPresets(api).then(setCropList) }, [wantCrops, cropList, client, api])
+  useEffect(() => { setPresetName("") }, [presetType])
 
-  const names = presets.split(/[,;\n]/).map((x) => x.trim()).filter(Boolean)
+  const typed = presets.split(/[,;\n]/).map((x) => x.trim()).filter(Boolean)
+  const names = Array.from(new Set([...picked, ...typed]))
   const needsName = presetType === "Crop" || presetType === "Rendition"
   const op: MaintenanceOp | null =
     action === "CreatePresetCrops" ? { action }
@@ -731,14 +742,37 @@ function MaintenanceForm({ client, environment, total, hasInput, busy, onStart }
         ))}
       </div>
       <div className="flex flex-col gap-2 max-w-xl">
-        {action === "CreateRenditions" && <Input placeholder="Rendition preset names, comma-separated, e.g. web-large, removeBG" value={presets} onChange={(e) => setPresets(e.target.value)} disabled={busy} />}
+        {action === "CreateRenditions" && (
+          <PresetPicker
+            list={renditionList}
+            what="rendition presets"
+            onRefresh={async () => { const l = await loadRenditionPresets(api); setRenditionList(l); return countNew((renditionList?.presets ?? []).map((p) => ({ id: p.name })), l.presets.map((p) => ({ id: p.name }))) }}
+            disabled={busy}
+            multi
+            picked={picked}
+            onPick={(name) => setPicked((prev) => { const next = new Set(prev); if (next.has(name)) next.delete(name); else next.add(name); return next })}
+          >
+            <Input placeholder={renditionList?.presets.length ? "Other preset names, comma-separated (optional)" : "Rendition preset names, comma-separated, e.g. web-large, removeBG"} value={presets} onChange={(e) => setPresets(e.target.value)} disabled={busy} />
+          </PresetPicker>
+        )}
         {(action === "CreatePublicLinks" || action === "DeletePublicLinks") && (
           <div className="flex flex-wrap items-center gap-2">
             <select className="h-9 rounded-md border border-border bg-background px-2 text-sm" value={presetType} onChange={(e) => setPresetType(e.target.value as PublicLinkPresetType)} disabled={busy}>
               {PRESET_TYPES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
             </select>
-            {needsName && <Input className="flex-1 min-w-48" placeholder={`${presetType} preset name`} value={presetName} onChange={(e) => setPresetName(e.target.value)} disabled={busy} />}
           </div>
+        )}
+        {(action === "CreatePublicLinks" || action === "DeletePublicLinks") && needsName && (
+          <PresetPicker
+            list={presetType === "Crop" ? cropList : renditionList}
+            what={presetType === "Crop" ? "crop presets" : "rendition presets"}
+            onRefresh={async () => { const l = presetType === "Crop" ? await loadCropPresets(api) : await loadRenditionPresets(api); const prev = presetType === "Crop" ? cropList : renditionList; if (presetType === "Crop") setCropList(l); else setRenditionList(l); return countNew((prev?.presets ?? []).map((p) => ({ id: p.name })), l.presets.map((p) => ({ id: p.name }))) }}
+            disabled={busy}
+            picked={new Set(presetName ? [presetName] : [])}
+            onPick={(name) => setPresetName((cur) => (cur === name ? "" : name))}
+          >
+            <Input placeholder={`${presetType} preset name`} value={presetName} onChange={(e) => setPresetName(e.target.value)} disabled={busy} />
+          </PresetPicker>
         )}
         <p className="text-[11px] text-muted-foreground">{info.note}</p>
       </div>
@@ -762,6 +796,40 @@ function MaintenanceForm({ client, environment, total, hasInput, busy, onStart }
           </DialogFooter>
         </DialogContent>
       </Dialog>
+    </div>
+  )
+}
+
+/** The tenant's presets as a list to tick (or pick one from), with a typed fallback (children) below it. */
+function PresetPicker({ list, what, onRefresh, disabled, multi, picked, onPick, children }: {
+  list: PresetList | null; what: string; onRefresh: () => Promise<number>; disabled?: boolean; multi?: boolean
+  picked: Set<string>; onPick: (name: string) => void; children: React.ReactNode
+}) {
+  if (!list) return <p className="text-xs text-muted-foreground flex items-center gap-1.5"><Loader2 className="w-3.5 h-3.5 animate-spin" /> Reading the tenant&apos;s {what}…</p>
+  return (
+    <div className="flex flex-col gap-2">
+      {list.presets.length > 0 && (
+        <>
+          <div className="max-h-56 overflow-y-auto divide-y divide-border rounded-md border border-border">
+            {list.presets.map((p) => (
+              <label key={p.name} className="flex items-center gap-2 px-3 py-1.5 text-sm cursor-pointer hover:bg-muted/60">
+                <input type={multi ? "checkbox" : "radio"} name={multi ? undefined : `preset-${what}`} checked={picked.has(p.name)} onChange={() => onPick(p.name)} disabled={disabled} />
+                <span className="min-w-0 flex-1 truncate">{p.name}</span>
+                {p.detail && <span className="text-[11px] text-muted-foreground truncate max-w-[50%]">{p.detail}</span>}
+              </label>
+            ))}
+          </div>
+        </>
+      )}
+      <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+        <span className="flex-1">
+          {list.presets.length
+            ? <>{list.presets.length.toLocaleString()} {what} from the <span className="font-mono">{list.source}</span> setting{multi ? "; tick one or more" : ""}.</>
+            : <>Couldn&apos;t list the {what} ({list.error ?? "none found"}); type the names instead, as set up in the tenant.</>}
+        </span>
+        <RefreshButton onRefresh={onRefresh} what={{ one: what.replace(/s$/, ""), many: what }} disabled={disabled} />
+      </div>
+      {children}
     </div>
   )
 }
