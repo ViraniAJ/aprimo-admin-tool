@@ -15,6 +15,7 @@ import { DropZone } from "@/components/ui/drop-zone"
 import { type IdImport, idsFromFile, idsFromText } from "@/lib/record-ids"
 import { searchRecordIds } from "@/lib/file-finder"
 import { useClassificationSource, ClassificationSourcePicker } from "@/components/classification-source"
+import { RefreshButton, countNew } from "@/components/refresh-button"
 import { type CollectionInfo, type ExtraFile, type RecordScan, listCollections, collectionRecordIds, scanRecord, scanRecords, mapLimit, failedScan, removeAdditionalFiles, filesToCsv, downloadText } from "@/lib/rendition-cleanup"
 
 // Additional File Cleanup: pick a collection (or load record ids from a CSV/Excel file or a pasted list), scan the master file's latest version
@@ -390,9 +391,12 @@ export function RenditionCleanupPage() {
                     <p className="text-[11px] text-muted-foreground">Ids can be written with or without hyphens. A CSV exported from this tool works too: it reads the record_id column.</p>
                   </>
                 ) : (<>
-                <div className="relative">
-                  <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
-                  <Input className="pl-8" placeholder={collections ? `Search ${collections.length} collections…` : "Loading collections…"} value={colQuery} onChange={(e) => setColQuery(e.target.value)} disabled={!collections || busy} />
+                <div className="flex items-center gap-1">
+                  <div className="relative flex-1">
+                    <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+                    <Input className="pl-8" placeholder={collections ? `Search ${collections.length} collections…` : "Loading collections…"} value={colQuery} onChange={(e) => setColQuery(e.target.value)} disabled={!collections || busy} />
+                  </div>
+                  {collections && client && <RefreshButton onRefresh={async () => { const c = await listCollections(client); const n = countNew(collections, c); setCollections(c); return n }} what={{ one: "collection", many: "collections" }} disabled={busy} />}
                 </div>
                 {colError && <p className="text-xs text-destructive">{colError}</p>}
                 {collection ? (

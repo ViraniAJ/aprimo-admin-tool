@@ -3,6 +3,7 @@ import { Loader2, Search, ChevronDown, ChevronUp } from "lucide-react"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
 import type { CollectionInfo } from "@/lib/rendition-cleanup"
+import { RefreshButton } from "@/components/refresh-button"
 
 // Picks a collection from the tenant's list: one search box that matches the name, the description or the id (with
 // or without hyphens), the first FIRST_ROWS shown with Show all / Show fewer. A full id that isn't in the list (not
@@ -13,7 +14,7 @@ const MAX_ROWS = 200
 const hex = (s: string) => s.replace(/[-{}\s]/g, "").toLowerCase()
 const FULL_ID = /^[0-9a-f]{32}$/
 
-export function CollectionPicker({ collections, staticOnly, disabled, onPick, lookup, error }: {
+export function CollectionPicker({ collections, staticOnly, disabled, onPick, lookup, error, onRefresh }: {
   collections: CollectionInfo[] | null
   /** Only static collections (a target for adding records). */
   staticOnly?: boolean
@@ -23,6 +24,8 @@ export function CollectionPicker({ collections, staticOnly, disabled, onPick, lo
   lookup?: (id: string) => Promise<{ id: string; name: string; type: string }>
   /** Shown under the list (e.g. from the parent's own checks). */
   error?: string | null
+  /** Reads the tenant's collections again; returns how many are new. */
+  onRefresh?: () => Promise<number>
 }) {
   const [query, setQuery] = useState("")
   const [expanded, setExpanded] = useState(false)
@@ -57,15 +60,18 @@ export function CollectionPicker({ collections, staticOnly, disabled, onPick, lo
   const kind = staticOnly ? "static collections" : "collections"
   return (
     <div className="flex flex-col gap-2">
-      <div className="relative">
-        <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
-        <Input
-          className="pl-8"
-          placeholder={collections ? `Search ${pool.length.toLocaleString()} ${kind} by name or id…` : "Loading collections…"}
-          value={query}
-          onChange={(e) => { setQuery(e.target.value); setLookupError(null) }}
-          disabled={disabled}
-        />
+      <div className="flex items-center gap-1">
+        <div className="relative flex-1">
+          <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+          <Input
+            className="pl-8"
+            placeholder={collections ? `Search ${pool.length.toLocaleString()} ${kind} by name or id…` : "Loading collections…"}
+            value={query}
+            onChange={(e) => { setQuery(e.target.value); setLookupError(null) }}
+            disabled={disabled}
+          />
+        </div>
+        {onRefresh && <RefreshButton onRefresh={onRefresh} what={{ one: "collection", many: "collections" }} disabled={disabled || !collections} />}
       </div>
       <div className={`${expanded ? "max-h-96" : ""} overflow-y-auto divide-y divide-border rounded-md border border-border`}>
         {!collections && !offerLookup && <div className="text-xs text-muted-foreground px-3 py-4 flex items-center gap-1.5"><Loader2 className="w-3.5 h-3.5 animate-spin" /> Loading collections…</div>}

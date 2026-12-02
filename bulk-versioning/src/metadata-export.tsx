@@ -11,6 +11,7 @@ import { DropZone } from "@/components/ui/drop-zone"
 import { toast } from "sonner"
 import { formatBytes } from "@/lib/bulk-versioning"
 import { type CollectionInfo, listCollections, downloadText } from "@/lib/rendition-cleanup"
+import { RefreshButton, countNew } from "@/components/refresh-button"
 import { type IdImport, idsFromFile, idsFromText } from "@/lib/record-ids"
 import {
   type Api, type Cursor, type FieldDef, type LanguageInfo, type RawRecord, type RowOptions, type Source,
@@ -406,9 +407,12 @@ export function MetadataExportPage() {
                 </div>
               ) : (
                 <>
-                  <div className="relative">
-                    <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
-                    <Input className="pl-8" placeholder={collections ? `Search ${collections.length} collections…` : "Loading collections…"} value={colQuery} onChange={(e) => setColQuery(e.target.value)} disabled={!collections || busy} />
+                  <div className="flex items-center gap-1">
+                    <div className="relative flex-1">
+                      <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+                      <Input className="pl-8" placeholder={collections ? `Search ${collections.length} collections…` : "Loading collections…"} value={colQuery} onChange={(e) => setColQuery(e.target.value)} disabled={!collections || busy} />
+                    </div>
+                    {collections && client && <RefreshButton onRefresh={async () => { const c = await listCollections(client); const n = countNew(collections, c); setCollections(c); return n }} what={{ one: "collection", many: "collections" }} disabled={busy} />}
                   </div>
                   <div className="max-h-56 overflow-y-auto divide-y divide-border rounded-md border border-border">
                     {filteredCollections.map((c) => (

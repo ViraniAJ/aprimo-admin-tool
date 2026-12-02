@@ -18,6 +18,7 @@ import { type TagField, type TagSpec, type TagMode, TAG_BATCH, loadTagFields, ta
 import { useClassificationSource } from "@/components/classification-source"
 import { StepMarker, stepCardClass, type StepState } from "@/rendition-cleanup"
 import { CollectionPicker } from "@/components/collection-picker"
+import { RefreshButton, countNew } from "@/components/refresh-button"
 
 // Additional Files › Find records, the last step: what to do with the records found.
 //  - Add to a collection: static collections of at most 5,000 records (Aprimo's limit), in numbered parts when
@@ -135,6 +136,8 @@ export function RecordsActions(props: {
   environment: string
   collections: CollectionInfo[] | null
   onCollectionCreated?: (c: CollectionInfo) => void
+  /** Reads the collections again; returns how many are new. */
+  onRefreshCollections?: () => Promise<number>
   input: RecordsInput
   /** No records to act on yet (the card still shows a saved job). */
   locked?: boolean
@@ -334,7 +337,7 @@ export function RecordsActions(props: {
           />
         )}
 
-        {tab === "collection" && !job && loaded && <CollectionForm {...shared} collections={props.collections} ids={input.kind === "ids" ? input.ids : null} />}
+        {tab === "collection" && !job && loaded && <CollectionForm {...shared} collections={props.collections} onRefresh={props.onRefreshCollections} ids={input.kind === "ids" ? input.ids : null} />}
         {tab === "tag" && !job && loaded && <TagForm {...shared} suggested={props.suggestedTag} sampleIds={async () => { const f = freshInput(); return f ? firstIds(f.blob, 25) : [] }} />}
       </CardContent>
     </Card>
@@ -438,7 +441,7 @@ interface FormProps {
   onStart: (make: (base: Omit<JobBase, "input">, input: JobInput) => Job) => Promise<void>
 }
 
-function CollectionForm({ client, environment, total, hasInput, busy, onStart, collections, ids }: FormProps & { collections: CollectionInfo[] | null; ids: string[] | null }) {
+function CollectionForm({ client, environment, total, hasInput, busy, onStart, collections, ids, onRefresh }: FormProps & { collections: CollectionInfo[] | null; ids: string[] | null; onRefresh?: () => Promise<number> }) {
   const [target, setTarget] = useState<"new" | "existing">("new")
   const [name, setName] = useState("")
   const [description, setDescription] = useState("")
@@ -509,7 +512,7 @@ function CollectionForm({ client, environment, total, hasInput, busy, onStart, c
         </div>
       ) : (
         <div className="max-w-3xl">
-          <CollectionPicker collections={collections} staticOnly disabled={busy} lookup={findStatic} onPick={(c) => pick({ id: c.id, name: c.name })} />
+          <CollectionPicker collections={collections} staticOnly disabled={busy} onRefresh={onRefresh} lookup={findStatic} onPick={(c) => pick({ id: c.id, name: c.name })} />
         </div>
       )}
       {sizeError && <p className="text-xs text-destructive">Couldn&apos;t read the collection: {sizeError}</p>}
@@ -633,9 +636,12 @@ function TagForm({ client, api, environment, total, hasInput, busy, onStart, sug
             </div>
           ) : (
             <>
-              <div className="relative">
-                <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
-                <Input className="pl-8" placeholder={fields ? `Search ${fields.length.toLocaleString()} fields that can hold a tag…` : "Loading fields…"} value={query} onChange={(e) => setQuery(e.target.value)} disabled={busy || !fields} />
+              <div className="flex items-center gap-1">
+                <div className="relative flex-1">
+                  <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+                  <Input className="pl-8" placeholder={fields ? `Search ${fields.length.toLocaleString()} fields that can hold a tag…` : "Loading fields…"} value={query} onChange={(e) => setQuery(e.target.value)} disabled={busy || !fields} />
+                </div>
+                {fields && client && <RefreshButton onRefresh={async () => { const f = await loadTagFields(client); const n = countNew(fields, f); setFields(f); return n }} what={{ one: "field", many: "fields" }} disabled={busy} />}
               </div>
               <div className="max-h-64 overflow-y-auto divide-y divide-border rounded-md border border-border">
                 {!fields && !loadError && <div className="text-xs text-muted-foreground px-3 py-4 flex items-center gap-1.5"><Loader2 className="w-3.5 h-3.5 animate-spin" /> Loading fields…</div>}
@@ -676,9 +682,12 @@ function TagForm({ client, api, environment, total, hasInput, busy, onStart, sug
             </div>
           ) : (
             <>
-              <div className="relative">
-                <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
-                <Input className="pl-8" placeholder={classes.nodes ? `Search ${classes.nodes.length.toLocaleString()} classifications…` : "Loading classifications…"} value={classQuery} onChange={(e) => setClassQuery(e.target.value)} disabled={busy || !classes.nodes} />
+              <div className="flex items-center gap-1">
+                <div className="relative flex-1">
+                  <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+                  <Input className="pl-8" placeholder={classes.nodes ? `Search ${classes.nodes.length.toLocaleString()} classifications…` : "Loading classifications…"} value={classQuery} onChange={(e) => setClassQuery(e.target.value)} disabled={busy || !classes.nodes} />
+                </div>
+                {classes.nodes && <RefreshButton onRefresh={classes.reload} what={{ one: "classification", many: "classifications" }} disabled={busy} />}
               </div>
               {classShown.length > 0 && (
                 <div className="max-h-64 overflow-y-auto divide-y divide-border rounded-md border border-border">

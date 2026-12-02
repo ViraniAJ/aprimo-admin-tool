@@ -19,6 +19,7 @@ import { type LargeSource, type StoredRule, countSource, collectionSource, readS
 import { canPickFiles } from "@/lib/browser-files"
 import { FindToFileCard } from "@/large-find-cards"
 import { RecordsActions } from "@/records-actions"
+import { countNew } from "@/components/refresh-button"
 import { CollectionPicker } from "@/components/collection-picker"
 
 // Additional File Finder: scan records from a collection, a search or a list of ids, find the ones that have (or
@@ -369,6 +370,15 @@ export function AdditionalFileFinderPage() {
   const matchIds = useMemo(() => matches.map((m) => m.scan.recordId.replace(/[-{}]/g, "").toLowerCase()), [matches])
   const ruleShort = () => `${want === "has" ? "Has" : "Missing"} ${labels.size ? Array.from(labels).join(" or ") : types.size ? Array.from(types).map((t) => TYPE_LABEL[t] ?? t).join(" or ") : "additional file"}`
   const suggestedTag = `${ruleShort()} · ${new Date().toLocaleDateString("en-CA")}` // YYYY-MM-DD, local
+  /** Reads the collections again (for ones created in Aprimo since the page loaded). Returns how many are new. */
+  async function reloadCollections(): Promise<number> {
+    if (!client) return 0
+    const c = await listCollections(client)
+    const n = countNew(collections, c)
+    setCollections(c)
+    setColError(null)
+    return n
+  }
   const addCollection = (c: CollectionInfo) => setCollections((prev) => (prev ? [...prev.filter((x) => x.id !== c.id), c].sort((a, b) => a.name.localeCompare(b.name)) : prev))
 
   const step1: StepState = sourceReady ? "done" : "active"
@@ -456,7 +466,7 @@ export function AdditionalFileFinderPage() {
                         <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => { setCollection(null); resetScan() }} disabled={busy}>Change</Button>
                       </div>
                     ) : (
-                      <CollectionPicker collections={collections} disabled={busy} lookup={(id) => findCollection(id, false)} onPick={(c) => { setCollection({ id: c.id, name: c.name, type: c.type === "Dynamic" ? "Dynamic" : "Static", description: (c as { description?: string }).description ?? "" }); resetScan() }} />
+                      <CollectionPicker collections={collections} disabled={busy} onRefresh={reloadCollections} lookup={(id) => findCollection(id, false)} onPick={(c) => { setCollection({ id: c.id, name: c.name, type: c.type === "Dynamic" ? "Dynamic" : "Static", description: (c as { description?: string }).description ?? "" }); resetScan() }} />
                     )}
                   </>
                 )}
@@ -592,6 +602,7 @@ export function AdditionalFileFinderPage() {
               environment={env}
               collections={collections}
               onCollectionCreated={addCollection}
+            onRefreshCollections={reloadCollections}
               input={{ kind: "ids", ids: matchIds, label: `${matchIds.length.toLocaleString()} matching records (${sourceLabel})` }}
               locked={step3 === "locked" || !matches.length}
               lockedNote="Find some records first"
@@ -625,6 +636,7 @@ export function AdditionalFileFinderPage() {
             environment={env}
             collections={collections}
             onCollectionCreated={addCollection}
+            onRefreshCollections={reloadCollections}
             input={{ kind: "file" }}
             suggestedTag={suggestedTag}
             visible={!!large}
