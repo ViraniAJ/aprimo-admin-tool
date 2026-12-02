@@ -1,5 +1,3 @@
-import { Expander } from "aprimo-js"
-import type { Record as AprimoSDKRecord } from "aprimo-js/model"
 import { type Api, apiCall } from "@/lib/metadata-export"
 
 // Checks a list of record ids against Aprimo: which exist (and you can see), with their titles and master file
@@ -16,8 +14,13 @@ const nid = (id: unknown) => String(id ?? "").replace(/[-{}]/g, "").toLowerCase(
 export interface Found { title: string; fileName: string }
 export interface Lookup { found: Map<string, Found>; checked: number; stopped: boolean }
 
-/** select-record: the master file's latest version, for its file name. */
-const HEADERS = () => (Expander.create().for<AprimoSDKRecord>("Record").expand("masterfilelatestversion") as unknown as { getHeaders(): Record<string, string> }).getHeaders()
+/**
+ * select-record: the title is opt-in ("returned only when requested", Aprimo's spec), and the master file's latest
+ * version gives the file name. In plain JSON the master file comes back as masterFileLatestVersion; in HAL, under
+ * _embedded.masterfilelatestversion: both are read.
+ */
+const HEADERS = () => ({ "select-record": "title,masterfilelatestversion" })
+type Hit = { id: string; title?: string; masterFileLatestVersion?: { fileName?: string } | null; _embedded?: { masterfilelatestversion?: { fileName?: string } } }
 
 export async function lookupRecords(api: Api, ids: string[], onProgress?: (done: number) => void, shouldStop?: () => boolean): Promise<Lookup> {
   const found = new Map<string, Found>()
@@ -36,8 +39,8 @@ export async function lookupRecords(api: Api, ids: string[], onProgress?: (done:
         body: { searchExpression: { expression: batch.map((id) => `Id = '${id}'`).join(" OR ") } },
         headers,
       })
-      for (const r of (res?.items ?? []) as Array<{ id: string; title?: string; _embedded?: { masterfilelatestversion?: { fileName?: string } } }>)
-        found.set(nid(r.id), { title: r.title ?? "", fileName: r._embedded?.masterfilelatestversion?.fileName ?? "" })
+      for (const r of (res?.items ?? []) as Hit[])
+        found.set(nid(r.id), { title: r.title ?? "", fileName: (r.masterFileLatestVersion ?? r._embedded?.masterfilelatestversion)?.fileName ?? "" })
       done += batch.length
       onProgress?.(done)
     }
