@@ -1,0 +1,93 @@
+import { type Api, ApiError, apiCall } from "@/lib/metadata-export"
+import type { TagSpec, TagMode } from "@/lib/record-tags"
+
+// Bulk maintenance jobs (Aprimo DAM REST API, POST /api/core/maintenancejobs with type "BulkRecord"): one request
+// hands Aprimo a list of record ids and the actions to run on each, and Aprimo works through them on its own job
+// queue. This is how the DAM's own bulk actions run, and far lighter than one record update per request.
+//
+// - Used for tags (OverwriteField / AppendToField / RemoveFromField, ClassifyRecord / UnclassifyRecord) and for
+//   the "Run a maintenance job" tab (CreatePresetCrops, CreateRenditions, CreatePublicLinks, DeletePublicLinks).
+// - JOB_SIZE records per job: small enough that one failed or slow job is a small part of the run.
+// - Progress: GET /maintenancejob/{id} (status, targetsCount, failedTargetsCount); the failures come from
+//   GET /maintenancejob/{id}/targets (errorDetails per target).
+// - Notifications are switched off: dozens of jobs would otherwise mean dozens of emails.
+// Shapes are from Aprimo's published OpenAPI spec (developers.aprimo.com, DAM OpenAPI specification).
+
+export const JOB_SIZE = 500
+
+export type MaintenanceOp =
+  | { action: "CreatePresetCrops" }
+  | { action: "CreateRenditions"; presets: string[] }
+  | { action: "CreatePublicLinks" | "DeletePublicLinks"; presetType: PublicLinkPresetType; presetName?: string }
+
+export type PublicLinkPresetType = "All" | "OriginalFile" | "Crop" | "Rendition" | "AdaptiveStreaming"
+
+export interface JobAction { action: string; parameters?: Record<string, unknown> }
+
+/** One job sent to Aprimo, as kept with the run. */
+export interface SubmittedJob { id: string; count: number; status: string; failed: number; message?: string | null }
+
+const DONE = new Set(["Success", "Failed", "PartiallyFailed", "Cancelled"])
+export const jobDone = (j: SubmittedJob) => DONE.has(j.status)
+
+export function describeOp(op: MaintenanceOp): string {
+  if (op.action === "CreatePresetCrops") return "Create preset crops"
+  if (op.action === "CreateRenditions") return `Create renditions: ${op.presets.join(", ")}`
+  const what = op.presetType === "All" ? "all presets" : op.presetName ? `${op.presetType.toLowerCase()} preset ${op.presetName}` : op.presetType === "OriginalFile" ? "the original file" : op.presetType
+  return `${op.action === "CreatePublicLinks" ? "Create" : "Delete"} public links (${what})`
+}
+
+export function opActions(op: MaintenanceOp): JobAction[] {
+  if (op.action === "CreatePresetCrops") return [{ action: "CreatePresetCrops" }]
+  if (op.action === "CreateRenditions") return [{ action: "CreateRenditions", parameters: { presets: op.presets } }]
+  const preset: Record<string, string> = { presetType: op.presetType }
+  if (op.presetName) preset.presetName = op.presetName
+  return [{ action: op.action, parameters: { presets: [preset] } }]
+}
+
+/** The actions that put a tag on (or take it off) every record of a job. */
+export function tagActions(t: TagSpec, mode: TagMode): JobAction[] {
+  if (t.kind === "classification") return [{ action: mode === "add" ? "ClassifyRecord" : "UnclassifyRecord", parameters: { classificationId: t.id } }]
+  const f = t.field
+  const lang = f.localized ? { languageId: t.languageId } : {}
+  const item = f.dataType === "OptionList" ? t.optionId ?? "" : t.value
+  if (f.dataType === "SingleLineText" || f.dataType === "MultiLineText") {
+    // A text field holds one value: tagging overwrites it, removing clears it (only on these records).
+    return [{ action: "OverwriteField", parameters: { fieldId: f.id, value: mode === "add" ? t.value : "", ...lang } }]
+  }
+  if (mode === "remove") return [{ action: "RemoveFromField", parameters: { fieldId: f.id, value: item, ...lang } }]
+  if (f.dataType === "OptionList" && !f.multi) return [{ action: "OverwriteField", parameters: { fieldId: f.id, value: [item], ...lang } }]
+  return [{ action: "AppendToField", parameters: { fieldId: f.id, value: item, ...lang } }]
+}
+
+/** Creates a BulkRecord maintenance job; returns its id. Throws ApiError (with the status) when Aprimo refuses. */
+export async function createBulkJob(api: Api, recordIds: string[], actions: JobAction[], title: string, signal?: AbortSignal): Promise<string> {
+  const res = await apiCall(api, "POST", "maintenancejobs", {
+    body: { type: "BulkRecord", targets: [{ recordIds }], actions, title, disableNotification: true, priority: "Medium" },
+    signal,
+  })
+  const id = res?.id ?? res?._links?.self?.href?.split("/").pop()
+  if (!id) throw new Error("Aprimo accepted the job but didn't return its id")
+  return String(id)
+}
+
+export async function readJob(api: Api, id: string, signal?: AbortSignal): Promise<Pick<SubmittedJob, "status" | "failed" | "message">> {
+  const j = await apiCall(api, "GET", `maintenancejob/${id}`, { signal })
+  return { status: String(j?.status ?? "Pending"), failed: Number(j?.failedTargetsCount ?? 0), message: j?.message ?? null }
+}
+
+/** The first few failure messages of a job. */
+export async function jobFailures(api: Api, id: string, limit = 5): Promise<string[]> {
+  try {
+    const res = await apiCall(api, "GET", `maintenancejob/${id}/targets`, { query: { pageSize: 50 } })
+    return ((res?.items ?? []) as Array<{ objectId?: string; recordId?: string; errorDetails?: string; message?: string }>)
+      .filter((t) => t.errorDetails || t.message)
+      .slice(0, limit)
+      .map((t) => `${t.objectId ?? t.recordId ?? "?"}: ${t.errorDetails ?? t.message}`)
+  } catch {
+    return []
+  }
+}
+
+/** Aprimo turned the job down for good (not a rate limit or a server hiccup): the caller may fall back. */
+export const refused = (e: unknown) => e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 429

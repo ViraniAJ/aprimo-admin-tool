@@ -16,8 +16,9 @@ import { FacetRow, StepMarker, stepCardClass, TYPE_LABEL, type StepState } from 
 import { useClassificationSource, ClassificationSourcePicker } from "@/components/classification-source"
 import type { Api } from "@/lib/metadata-export"
 import { type LargeSource, type StoredRule, countSource, collectionSource, readSample, SAMPLE } from "@/lib/large-find"
-import { canPickFiles } from "@/lib/browser-files"
-import { FindToFileCard } from "@/large-find-cards"
+import { displayPath, readBack, openTool } from "@/lib/browser-files"
+import { FindToFileCard, type FindJob } from "@/large-find-cards"
+import { giveFile } from "@/lib/tool-handoff"
 import { RecordsActions } from "@/records-actions"
 import { countNew } from "@/components/refresh-button"
 import { CollectionPicker } from "@/components/collection-picker"
@@ -25,7 +26,7 @@ import { CollectionPicker } from "@/components/collection-picker"
 // Additional File Finder: scan records from a collection, a search or a list of ids, find the ones that have (or
 // are missing) an additional file of a given kind, such as a particular crop, then use them (records-actions.tsx):
 // add them to static collections (5,000 each, in parts), tag them with a field value or classification so one DAM
-// search finds them again, or export them to CSV. Files are never deleted here; the writes are collection
+// search finds them again, run a maintenance job on them (crops, renditions, public links), or export them to CSV. Files are never deleted here; the writes are collection
 // changes and, for tags, one field or classification per record, each after a confirmation.
 
 type SourceMode = "all" | "search" | "classification" | "collection" | "file"
@@ -74,7 +75,7 @@ export function AdditionalFileFinderPage() {
   const [chunks, setChunks] = useState(false)
   /** Set when the last scan chose large mode: the total, and the source a chunked run reads. */
   const [large, setLarge] = useState<{ total: number; source: LargeSource } | null>(null)
-  const [findJobActive, setFindJobActive] = useState(false)
+  const [findJob, setFindJob] = useState<FindJob | null>(null)
   const [handoffApplied, setHandoffApplied] = useState(false)
   const pendingCollection = useRef<string | null>(null)
   const autoScan = useRef(false)
@@ -370,6 +371,14 @@ export function AdditionalFileFinderPage() {
   const matchIds = useMemo(() => matches.map((m) => m.scan.recordId.replace(/[-{}]/g, "").toLowerCase()), [matches])
   const ruleShort = () => `${want === "has" ? "Has" : "Missing"} ${labels.size ? Array.from(labels).join(" or ") : types.size ? Array.from(types).map((t) => TYPE_LABEL[t] ?? t).join(" or ") : "additional file"}`
   const suggestedTag = `${ruleShort()} · ${new Date().toLocaleDateString("en-CA")}` // YYYY-MM-DD, local
+  /** Hands the finished find's file to Bulk Record Actions and opens it. */
+  async function openInActions() {
+    if (!findJob) return
+    const file = await readBack(findJob.path)
+    await giveFile({ environment: env, file, where: displayPath(findJob.path) })
+    openTool("actions")
+  }
+
   /** Reads the collections again (for ones created in Aprimo since the page loaded). Returns how many are new. */
   async function reloadCollections(): Promise<number> {
     if (!client) return 0
@@ -390,7 +399,7 @@ export function AdditionalFileFinderPage() {
       <main className="flex-1 w-full px-6 py-6">
         <div>
           <p className="text-muted-foreground mb-8 max-w-3xl">
-            Find the records that have, or are missing, a particular additional file, such as a specific crop, then add them to collections, tag them so one DAM search finds them again, or export them to CSV. Scan a collection, a search or a list of record ids; their files aren&apos;t changed.
+            Find the records that have, or are missing, a particular additional file, such as a specific crop, then add them to collections, tag them, run a maintenance job on them (preset crops, renditions, public links) or export them to CSV. Scan a collection, a search or a list of record ids; their files aren&apos;t changed.
           </p>
 
           <div className="grid gap-6 lg:grid-cols-2 mb-6">
@@ -596,7 +605,7 @@ export function AdditionalFileFinderPage() {
             <RecordsActions
               n={4}
               title={matches.length ? `Use these ${matches.length.toLocaleString()} records` : "Use these records"}
-              intro={<>Add the matching records to static collections, tag them so one DAM search finds them again (for example to run a maintenance job that creates crops, renditions or public links), or export them to CSV. Nothing is removed from a collection, and the files on the records aren&apos;t changed.</>}
+              intro={<>Add the matching records to static collections, tag them so one DAM search finds them again, run a maintenance job on them (create preset crops, renditions or public links), or export them to CSV. Nothing is removed from a collection.</>}
               client={client}
               api={api}
               environment={env}
@@ -612,8 +621,8 @@ export function AdditionalFileFinderPage() {
             />
           )}
 
-          {/* Large mode: the chunked find replaces step 4, and an add-from-file card follows. An unfinished (or
-              finished, not yet cleared) chunked find shows whatever is chosen above it. */}
+          {/* Large mode: the chunked find replaces step 4; its file then goes to Bulk Record Actions. An unfinished
+              (or finished, not yet cleared) chunked find shows whatever is chosen above it. */}
           <FindToFileCard
             n={large ? 4 : 5}
             environment={env}
@@ -625,22 +634,19 @@ export function AdditionalFileFinderPage() {
             total={large?.total ?? null}
             getSource={async () => { if (!large) throw new Error("Scan the records first."); return large.source }}
             onNeedOwnTab={handOff}
-            onJobChange={(j) => setFindJobActive(!!j)}
+            onJobChange={setFindJob}
           />
-          <RecordsActions
-            n={large ? 5 : findJobActive ? 6 : 5}
-            title="Use a file of record IDs"
-            intro={<>Reads the record ids in a CSV (the file from the step above, or any CSV with a Record ID column) a piece at a time, so its size doesn&apos;t matter, and adds them to static collections of up to 5,000 or tags them. Every run resumes where it stopped.</>}
-            client={client}
-            api={api}
-            environment={env}
-            collections={collections}
-            onCollectionCreated={addCollection}
-            onRefreshCollections={reloadCollections}
-            input={{ kind: "file" }}
-            suggestedTag={suggestedTag}
-            visible={!!large}
-          />
+          {findJob && (
+            <Card className={`mb-6 ${stepCardClass(findJob.finishedAt ? "active" : "locked")}`} aria-disabled={!findJob.finishedAt}>
+              <CardHeader><CardTitle className="text-lg flex items-center gap-2"><StepMarker n={large ? 5 : 6} state={findJob.finishedAt ? "active" : "locked"} /> Use the records found{!findJob.finishedAt && <span className="text-xs font-normal text-muted-foreground">When the find above has finished</span>}</CardTitle></CardHeader>
+              <CardContent className="flex flex-col gap-3">
+                <p className="text-sm text-muted-foreground max-w-3xl">
+                  The {findJob.matched.toLocaleString()} matching record{findJob.matched === 1 ? " is" : "s are"} in <span className="font-mono">{displayPath(findJob.path)}</span>. Bulk Record Actions adds them to collections (5,000 each, in parts), tags them, or runs a maintenance job on them such as creating preset crops, renditions or public links.
+                </p>
+                <div><Button onClick={openInActions} disabled={!findJob.finishedAt || !findJob.matched}><ExternalLink className="w-4 h-4" /> Open in Bulk Record Actions</Button></div>
+              </CardContent>
+            </Card>
+          )}
         </div>
       </main>
     </div>

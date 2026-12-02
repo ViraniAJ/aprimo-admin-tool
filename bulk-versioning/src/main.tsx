@@ -5,16 +5,17 @@ import { AprimoProvider, goHome } from "@/aprimo"
 import { BulkTool, type ToolMode } from "@/bulk-tool"
 import { AdditionalFilesPage } from "@/additional-files"
 import { MetadataExportPage } from "@/metadata-export"
+import { BulkRecordActionsPage } from "@/bulk-record-actions"
 
 // Entry point for renderer/bulk-versioning.html, which serves both Bulk
 // Versioning and (with ?mode=preview) Bulk Previews. Runs as its own page so
 // its Tailwind styles never touch the other tools in index.html.
 
-// One bundle serves four tools: ?tool=cleanup → Additional Files (Find records and Clean up tabs; &tab=cleanup opens the second), ?tool=export → Metadata Export, ?mode=preview → Bulk Previews, else Bulk Versioning.
+// One bundle serves five tools: ?tool=cleanup → Additional Files (Find records and Clean up tabs; &tab=cleanup opens the second), ?tool=actions → Bulk Record Actions, ?tool=export → Metadata Export, ?mode=preview → Bulk Previews, else Bulk Versioning.
 const PARAMS = new URLSearchParams(window.location.search)
-const TOOL: "cleanup" | "export" | "bulk" = PARAMS.get("tool") === "cleanup" ? "cleanup" : PARAMS.get("tool") === "export" ? "export" : "bulk"
+const TOOL: "cleanup" | "export" | "actions" | "bulk" = PARAMS.get("tool") === "cleanup" ? "cleanup" : PARAMS.get("tool") === "export" ? "export" : PARAMS.get("tool") === "actions" ? "actions" : "bulk"
 const MODE: ToolMode = PARAMS.get("mode") === "preview" ? "preview" : "version"
-const TITLE = TOOL === "cleanup" ? "Additional Files" : TOOL === "export" ? "Metadata Export" : MODE === "preview" ? "Bulk Previews" : "Bulk Versioning"
+const TITLE = TOOL === "cleanup" ? "Additional Files" : TOOL === "actions" ? "Bulk Record Actions" : TOOL === "export" ? "Metadata Export" : MODE === "preview" ? "Bulk Previews" : "Bulk Versioning"
 
 function followSystemTheme() {
   const mq = window.matchMedia("(prefers-color-scheme: dark)")
@@ -59,7 +60,7 @@ async function boot() {
   createRoot(document.getElementById("root")!).render(
     <AprimoProvider environment={session.environment}>
       <Header environment={session.environment} autoRefresh={session.hasRefreshToken} />
-      {TOOL === "cleanup" ? <AdditionalFilesPage /> : TOOL === "export" ? <MetadataExportPage /> : <BulkTool mode={MODE} />}
+      {TOOL === "cleanup" ? <AdditionalFilesPage /> : TOOL === "actions" ? <BulkRecordActionsPage /> : TOOL === "export" ? <MetadataExportPage /> : <BulkTool mode={MODE} />}
       <Toaster richColors position="bottom-right" theme="system" />
     </AprimoProvider>,
   )

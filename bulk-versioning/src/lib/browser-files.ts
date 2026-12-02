@@ -22,3 +22,11 @@ export const canPickFiles = () => true
 
 /** The full path chosen in the Save dialog. */
 export const displayPath = (path: string) => path
+
+/** The desktop app can't read a saved file back here (the main process only writes): the user chooses it again. */
+export const readBack = async (_path: string): Promise<File | null> => null
+
+/** Opens another tool of this page (?tool=…) in this window. */
+export function openTool(tool: string) {
+  window.location.href = `bulk-versioning.html?tool=${tool}`
+}

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react"
-import { Loader2, Pause, RotateCcw, X, CheckCircle2, AlertCircle, FolderOpen, FileSpreadsheet, ListPlus, FolderPlus, ExternalLink, Tag, Download, Copy, Search, Eraser } from "lucide-react"
+import { Loader2, Pause, RotateCcw, X, CheckCircle2, AlertCircle, FolderOpen, FileSpreadsheet, ListPlus, FolderPlus, ExternalLink, Tag, Download, Copy, Search, Eraser, Wrench } from "lucide-react"
 import type { createClient } from "aprimo-js"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -19,13 +19,18 @@ import { useClassificationSource } from "@/components/classification-source"
 import { StepMarker, stepCardClass, type StepState } from "@/rendition-cleanup"
 import { CollectionPicker } from "@/components/collection-picker"
 import { RefreshButton, countNew } from "@/components/refresh-button"
+import { type MaintenanceOp, type SubmittedJob, type PublicLinkPresetType, JOB_SIZE, createBulkJob, readJob, jobFailures, jobDone, refused, tagActions, opActions, describeOp } from "@/lib/maintenance-jobs"
 
 // Additional Files › Find records, the last step: what to do with the records found.
 //  - Add to a collection: static collections of at most 5,000 records (Aprimo's limit), in numbered parts when
 //    there are more (lib/collection-parts.ts).
 //  - Tag records: set a value in a field, or add a classification, so one DAM search finds them again, e.g. to run a
 //    maintenance job on them; and remove that tag again (lib/record-tags.ts).
+//  - Run a maintenance job: create preset crops, renditions or public links (or delete public links) on the records.
 //  - Export CSV (normal finds only; a large find's file already is one).
+// Tags and maintenance jobs go to Aprimo as bulk maintenance jobs of up to 500 records (lib/maintenance-jobs.ts),
+// which Aprimo runs on its own queue; the card sends them, then follows them to the end. If Aprimo refuses a bulk
+// tag job, tagging falls back to one record update at a time (lib/record-tags.ts).
 // The records come either from the find on this page (their ids are saved with the job, so it resumes even after a
 // reload) or from a CSV of record ids, read a slice at a time (choose the same file again to resume). Every job
 // saves its resume point after each request of 100 records.
@@ -49,15 +54,36 @@ interface JobBase {
   finishedAt?: number
 }
 export interface CollectionJob extends JobBase { kind: "collection"; fill: FillState; added: number; already: number }
-export interface TagJob extends JobBase { kind: "tag"; tag: TagSpec; mode: TagMode; changed: number; unchanged: number; replaced: number }
-type Job = CollectionJob | TagJob
+/** A run that sends bulk maintenance jobs: the jobs sent so far, and whether every record has been sent. */
+interface JobsState {
+  jobs?: SubmittedJob[]
+  /** Every record has been sent in a job; what's left is following the jobs to the end. */
+  submitted?: boolean
+}
+export interface TagJob extends JobBase, JobsState {
+  kind: "tag"; tag: TagSpec; mode: TagMode; changed: number; unchanged: number; replaced: number
+  /** "bulk": maintenance jobs; "records" (or unset, before 0.17.2): one update per record. */
+  method?: "bulk" | "records"
+  /** Why a bulk run went over to one record at a time. */
+  fallback?: string
+}
+export interface MaintJob extends JobBase, JobsState { kind: "maintenance"; op: MaintenanceOp; changed: number }
+type Job = CollectionJob | TagJob | MaintJob
 type Kind = Job["kind"]
 
-const jobKey = (kind: Kind, env: string, from: "file" | "ids") =>
-  kind === "collection" ? (from === "file" ? `additional-files.add:${env}` : `additional-files.add-matches:${env}`) : (from === "file" ? `additional-files.tag:${env}` : `additional-files.tag-matches:${env}`)
+const KEY: Record<Kind, [string, string]> = { collection: ["add", "add-matches"], tag: ["tag", "tag-matches"], maintenance: ["maint", "maint-matches"] }
+/** Where a tool keeps its runs: "<prefix>.<kind>:<environment>", one per kind and per input (file or ids). */
+const jobKey = (prefix: string, kind: Kind, env: string, from: "file" | "ids") => `${prefix}.${KEY[kind][from === "file" ? 0 : 1]}:${env}`
+const usesJobs = (j: Job): boolean => j.kind === "maintenance" || (j.kind === "tag" && j.method === "bulk")
+const asBulk = (j: Job) => j as TagJob | MaintJob
+const KINDS: Kind[] = ["collection", "tag", "maintenance"]
 const fileKeyOf = (f: File) => `${f.name}|${f.size}|${f.lastModified}`
 const idsBlob = (ids: string[]) => new Blob([`record_id\r\n${ids.join("\r\n")}\r\n`], { type: "text/csv" })
 const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`
+
+/** How often a bulk run checks its jobs, and how many it asks about each time. */
+const JOB_POLL_MS = 5_000
+const POLL_PER_ROUND = 4
 
 const fmtDuration = (ms: number) => {
   const s = Math.max(0, Math.round(ms / 1000))
@@ -69,7 +95,7 @@ const fmtBytes = (n: number) => (n < 1024 ? `${n} B` : n < 1 << 20 ? `${(n / 102
 function migrate(raw: unknown): Job | null {
   const j = raw as Record<string, any> | undefined
   if (!j) return null
-  if (j.kind === "collection" || j.kind === "tag") return j as Job
+  if (j.kind === "collection" || j.kind === "tag" || j.kind === "maintenance") return j as Job
   if (!j.target || !j.read) return null
   const t = j.target
   const base: FillBase = t.kind === "existing" ? { kind: "existing", id: t.id, name: t.name } : { kind: "new", name: t.name, description: t.description ?? "" }
@@ -142,15 +168,24 @@ export function RecordsActions(props: {
   /** No records to act on yet (the card still shows a saved job). */
   locked?: boolean
   lockedNote?: string
-  /** Offers an Export CSV tab. */
-  csv?: { count: number; onExport: () => void }
+  /** Offers an Export CSV tab; `note` describes the file. */
+  csv?: { count: number; onExport: () => void; note?: string }
   /** A suggested tag value, e.g. "Missing Crop · 2026-12-01". */
   suggestedTag: string
   /** Hide the card unless a job is saved. */
   visible: boolean
+  /** Saved runs live under this prefix (one tool's runs don't show in another). Default "additional-files". */
+  jobPrefix?: string
+  /** Runs saved under this prefix are moved to jobPrefix when found (file runs only), e.g. after a card moved tools. */
+  legacyPrefix?: string
+  /** A file handed over from another tool, chosen as if picked here. */
+  initialFile?: File | null
+  /** Shown before a file is chosen, e.g. where the file handed over from another tool was saved. */
+  fileHint?: React.ReactNode
 }) {
   const { client, api, environment, input } = props
   const from = input.kind
+  const prefix = props.jobPrefix ?? "additional-files"
   const [tab, setTab] = useState<Kind | "csv">("collection")
   const [file, setFile] = useState<File | null>(null)
   const [fileCount, setFileCount] = useState<{ ids: number; invalid: number } | "counting" | null>(null)
@@ -166,22 +201,35 @@ export function RecordsActions(props: {
     if (!environment) return
     let cancelled = false
     setJobs({})
-    for (const kind of ["collection", "tag"] as const) {
-      jobStore.get(jobKey(kind, environment, from)).then(
+    for (const kind of KINDS) {
+      ;(async () => {
+        let j = await jobStore.get(jobKey(prefix, kind, environment, from))
+        // A run saved by the tool this card used to live in: move it here.
+        if (!j && props.legacyPrefix && from === "file") {
+          const old = jobKey(props.legacyPrefix, kind, environment, from)
+          j = await jobStore.get(old)
+          if (j) { await jobStore.put(jobKey(prefix, kind, environment, from), j); await jobStore.remove(old) }
+        }
+        return j
+      })().then(
         (j) => !cancelled && setJobs((prev) => ({ ...prev, [kind]: migrate(j) })),
         () => !cancelled && setJobs((prev) => ({ ...prev, [kind]: null })),
       )
     }
     return () => { cancelled = true }
-  }, [environment, from])
+  }, [environment, from, prefix]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => { if (props.initialFile) chooseFile(props.initialFile) }, [props.initialFile]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // A saved job decides the tab shown first.
-  const loaded = jobs.collection !== undefined && jobs.tag !== undefined
+  const loaded = KINDS.every((k) => jobs[k] !== undefined)
   const pickedTab = useRef(false)
   useEffect(() => {
     if (!loaded || pickedTab.current) return
     pickedTab.current = true
-    if (!jobs.collection && jobs.tag) setTab("tag")
+    // An unfinished run first, then any saved one.
+    const pick = KINDS.find((k) => jobs[k] && !jobs[k]!.finishedAt) ?? KINDS.find((k) => jobs[k])
+    if (pick) setTab(pick)
   }, [loaded]) // eslint-disable-line react-hooks/exhaustive-deps
 
   async function chooseFile(f: File | null) {
@@ -205,12 +253,12 @@ export function RecordsActions(props: {
   const blobOf = (j: Job): Blob | null => (j.input.kind === "blob" ? j.input.blob : file && fileKeyOf(file) === j.input.fileKey ? file : null)
 
   async function store(j: Job) {
-    await jobStore.put(jobKey(j.kind, environment, from), j)
+    await jobStore.put(jobKey(prefix, j.kind, environment, from), j)
     setJobs((prev) => ({ ...prev, [j.kind]: j }))
   }
   async function clear(kind: Kind) {
     if (running === kind) stopRef.current = true
-    await jobStore.remove(jobKey(kind, environment, from)).catch(() => {})
+    await jobStore.remove(jobKey(prefix, kind, environment, from)).catch(() => {})
     setJobs((prev) => ({ ...prev, [kind]: null }))
     setRunError(null)
   }
@@ -227,33 +275,93 @@ export function RecordsActions(props: {
     let cur: Job = start
     const save = async (j: Job) => { cur = j; await store(j) }
     try {
-      const reader = new IdFileReader(fileSource(blob), cur.read)
+      let reader = new IdFileReader(fileSource(blob), cur.read)
       const filler = cur.kind === "collection"
         ? new CollectionFiller(client, cur.fill, (fill) => save({ ...(cur as CollectionJob), fill }), (c) => props.onCollectionCreated?.({ ...c, type: "Static" }))
         : null
       while (!stopRef.current) {
-        const batch = await reader.next(cur.kind === "collection" ? ADD_BATCH : TAG_BATCH)
-        const common = { read: batch.state, idsRead: cur.idsRead + batch.ids.length, invalid: cur.invalid + batch.invalid, finishedAt: batch.done ? Date.now() : undefined }
-        if (cur.kind === "collection" && filler) {
+        // Bulk runs, once everything is sent: follow the jobs until Aprimo has finished them all.
+        if (usesJobs(cur) && asBulk(cur).submitted) {
+          const next = await followJobs(asBulk(cur))
+          await save(next)
+          if (next.finishedAt) { finishedToast(next); break }
+          await pauseUnlessStopped(JOB_POLL_MS)
+          continue
+        }
+        const bulk = usesJobs(cur)
+        const batch = await reader.next(cur.kind === "collection" ? ADD_BATCH : bulk ? JOB_SIZE : TAG_BATCH)
+        const common = { read: batch.state, idsRead: cur.idsRead + batch.ids.length, invalid: cur.invalid + batch.invalid }
+        if (bulk) {
+          const bj = asBulk(cur)
+          let id: string | null = null
+          if (batch.ids.length) {
+            const actions = bj.kind === "tag" ? tagActions(bj.tag, bj.mode) : opActions(bj.op)
+            const title = `Aprimo Builder Tools: ${bj.kind === "tag" ? `${bj.mode === "add" ? "tag" : "untag"} ${describeTag(bj.tag)}` : describeOp(bj.op)}`
+            try {
+              id = await createBulkJob(api, batch.ids, actions, title)
+            } catch (e) {
+              // Aprimo won't take a bulk tag job (no right to create maintenance jobs, an action it doesn't know):
+              // tag one record at a time instead, from the same place in the list.
+              if (bj.kind === "tag" && refused(e) && !bj.jobs?.length) {
+                await save({ ...bj, method: "records", fallback: e instanceof Error ? e.message : String(e) })
+                reader = new IdFileReader(fileSource(blob), cur.read)
+                continue
+              }
+              throw e
+            }
+          }
+          const jobs = id ? [...(bj.jobs ?? []), { id, count: batch.ids.length, status: "Queued", failed: 0 }] : bj.jobs ?? []
+          await save({ ...bj, ...common, jobs, submitted: batch.done })
+        } else if (cur.kind === "collection" && filler) {
           const o = batch.ids.length ? await filler.add(batch.ids) : { added: 0, already: 0, failed: 0, errors: [] }
-          await save({ ...cur, ...common, fill: filler.state, added: cur.added + o.added, already: cur.already + o.already, failed: cur.failed + o.failed, errors: [...cur.errors, ...o.errors].slice(0, 20) })
+          await save({ ...cur, ...common, finishedAt: batch.done ? Date.now() : undefined, fill: filler.state, added: cur.added + o.added, already: cur.already + o.already, failed: cur.failed + o.failed, errors: [...cur.errors, ...o.errors].slice(0, 20) })
         } else if (cur.kind === "tag") {
           const o = batch.ids.length ? await tagBatch(client, api, batch.ids, cur.tag, cur.mode) : { changed: 0, unchanged: 0, replaced: 0, failed: 0, errors: [] }
-          await save({ ...cur, ...common, changed: cur.changed + o.changed, unchanged: cur.unchanged + o.unchanged, replaced: cur.replaced + o.replaced, failed: cur.failed + o.failed, errors: [...cur.errors, ...o.errors].slice(0, 20) })
+          await save({ ...cur, ...common, finishedAt: batch.done ? Date.now() : undefined, changed: cur.changed + o.changed, unchanged: cur.unchanged + o.unchanged, replaced: cur.replaced + o.replaced, failed: cur.failed + o.failed, errors: [...cur.errors, ...o.errors].slice(0, 20) })
         }
         rate.add(cur.idsRead)
-        if (batch.done) {
-          const j = cur
-          if (j.kind === "collection") toast[j.failed ? "warning" : "success"](`${plural(j.added, "record")} added${j.failed ? `, ${j.failed.toLocaleString()} failed` : ""}`)
-          else toast[j.failed ? "warning" : "success"](`${plural(j.changed, "record")} ${j.mode === "add" ? "tagged" : "untagged"}${j.failed ? `, ${j.failed.toLocaleString()} failed` : ""}`)
-          break
-        }
+        if (cur.finishedAt) { finishedToast(cur); break }
       }
     } catch (e) {
       setRunError(e instanceof Error ? e.message : String(e))
     } finally {
       setRunning(null)
     }
+  }
+
+  /** Reads the status of the oldest unfinished jobs (a few per round, to stay well inside the rate limit). */
+  async function followJobs(j: TagJob | MaintJob): Promise<Job> {
+    const jobs = [...(j.jobs ?? [])]
+    let asked = 0
+    for (let i = 0; i < jobs.length && asked < POLL_PER_ROUND; i++) {
+      if (jobDone(jobs[i])) continue
+      asked++
+      const now = await readJob(api, jobs[i].id)
+      // A failed or cancelled job counts all its records as failed; a partly failed one counts its failed targets.
+      const failed = now.status === "Failed" || now.status === "Cancelled" ? jobs[i].count : Math.min(jobs[i].count, now.failed)
+      jobs[i] = { ...jobs[i], ...now, failed }
+    }
+    const failed = jobs.reduce((n, x) => n + x.failed, 0)
+    const doneCount = jobs.filter(jobDone).reduce((n, x) => n + x.count - x.failed, 0)
+    const next = { ...j, jobs, failed, changed: doneCount }
+    if (!jobs.every(jobDone)) return next
+    // All finished: collect a few failure messages to show.
+    const errors: string[] = []
+    for (const x of jobs.filter((y) => y.failed > 0).slice(0, 4)) {
+      const details = await jobFailures(api, x.id, 3)
+      errors.push(...(details.length ? details : [`Job ${x.id}: ${x.status}${x.message ? ` (${x.message})` : ""}`]))
+    }
+    return { ...next, errors: errors.slice(0, 20), finishedAt: Date.now() }
+  }
+
+  async function pauseUnlessStopped(ms: number) {
+    for (let t = 0; t < ms && !stopRef.current; t += 250) await new Promise((r) => setTimeout(r, 250))
+  }
+
+  function finishedToast(j: Job) {
+    if (j.kind === "collection") toast[j.failed ? "warning" : "success"](`${plural(j.added, "record")} added${j.failed ? `, ${j.failed.toLocaleString()} failed` : ""}`)
+    else if (j.kind === "tag") toast[j.failed ? "warning" : "success"](`${plural(j.changed, "record")} ${j.mode === "add" ? "tagged" : "untagged"}${j.failed ? `, ${j.failed.toLocaleString()} failed` : ""}`)
+    else toast[j.failed ? "warning" : "success"](`${describeOp(j.op)}: ${plural(j.changed, "record")} done${j.failed ? `, ${j.failed.toLocaleString()} failed` : ""}`)
   }
 
   async function start(make: (base: Omit<JobBase, "input">, input: JobInput) => Job) {
@@ -265,11 +373,11 @@ export function RecordsActions(props: {
     await run(job)
   }
 
-  const anyJob = !!(jobs.collection || jobs.tag)
+  const anyJob = KINDS.some((k) => !!jobs[k])
   if (!props.visible && !anyJob) return null
   const job = tab === "csv" ? null : jobs[tab]
   const step: StepState = props.locked && !anyJob ? "locked" : job?.finishedAt && !job.failed ? "done" : "active"
-  const tabs: Array<[Kind | "csv", string]> = [["collection", "Add to a collection"], ["tag", "Tag records"], ...(props.csv ? [["csv", "Export CSV"] as [Kind | "csv", string]] : [])]
+  const tabs: Array<[Kind | "csv", string]> = [["collection", "Add to a collection"], ["tag", "Tag records"], ["maintenance", "Run a maintenance job"], ...(props.csv ? [["csv", "Export CSV"] as [Kind | "csv", string]] : [])]
   const hasInput = input.kind === "ids" ? input.ids.length > 0 : !!file && typeof fileCount === "object" && !!fileCount?.ids
   const shared = { client, api, environment, total, hasInput: hasInput && !props.locked, busy: !!running, onStart: start }
 
@@ -300,6 +408,7 @@ export function RecordsActions(props: {
                 <Button variant="outline" onClick={() => fileInput.current?.click()} disabled={!!running}><FolderOpen className="w-4 h-4" /> Choose a CSV of record ids…</Button>
               )}
             </div>
+            {!file && props.fileHint && <div className="text-xs text-muted-foreground max-w-3xl">{props.fileHint}</div>}
           </>
         )}
 
@@ -313,7 +422,7 @@ export function RecordsActions(props: {
 
         {tab === "csv" && props.csv && (
           <div className="flex flex-col gap-2">
-            <p className="text-xs text-muted-foreground max-w-3xl">One row per matching record: id, title, master file, the matching additional files and a link to the record. The file works as the input for other tools too, such as a bulk change from a list of record ids.</p>
+            <p className="text-xs text-muted-foreground max-w-3xl">{props.csv.note ?? "One row per matching record: id, title, master file, the matching additional files and a link to the record. The file works as the input for other tools too, such as Bulk Record Actions."}</p>
             <div><Button variant="outline" onClick={props.csv.onExport} disabled={!props.csv.count || !!running}><Download className="w-4 h-4" /> Export {props.csv.count.toLocaleString()} to CSV</Button></div>
           </div>
         )}
@@ -331,13 +440,14 @@ export function RecordsActions(props: {
             onClear={() => clear(job.kind)}
             onRemoveTag={job.kind === "tag" && job.mode === "add" && blobOf(job) ? () => {
               // The same records again, from the start, taking the tag off.
-              const again: TagJob = { ...job, mode: "remove", read: startIdRead(), idsRead: 0, invalid: 0, failed: 0, errors: [], changed: 0, unchanged: 0, replaced: 0, startedAt: Date.now(), finishedAt: undefined }
+              const again: TagJob = { ...job, mode: "remove", read: startIdRead(), idsRead: 0, invalid: 0, failed: 0, errors: [], changed: 0, unchanged: 0, replaced: 0, startedAt: Date.now(), finishedAt: undefined, jobs: [], submitted: false }
               store(again).then(() => run(again))
             } : undefined}
           />
         )}
 
         {tab === "collection" && !job && loaded && <CollectionForm {...shared} collections={props.collections} onRefresh={props.onRefreshCollections} ids={input.kind === "ids" ? input.ids : null} />}
+        {tab === "maintenance" && !job && loaded && <MaintenanceForm {...shared} />}
         {tab === "tag" && !job && loaded && <TagForm {...shared} suggested={props.suggestedTag} sampleIds={async () => { const f = freshInput(); return f ? firstIds(f.blob, 25) : [] }} />}
       </CardContent>
     </Card>
@@ -351,15 +461,23 @@ function JobPanel({ job, running, perMin, canResume, error, api, onPause, onResu
   onPause: () => void; onResume: () => void; onClear: () => void; onRemoveTag?: () => void
 }) {
   const size = job.input.kind === "blob" ? job.input.blob.size : job.input.fileSize
-  const pct = job.finishedAt ? 100 : size ? Math.min(100, (job.read.offset / size) * 100) : 0
-  const etaMs = running && perMin > 0 && job.read.offset > 0 ? ((size - job.read.offset) / job.read.offset) * job.idsRead / perMin * 60_000 : null
+  const bulk = usesJobs(job)
+  const sentJobs = bulk ? asBulk(job).jobs ?? [] : []
+  const sent = sentJobs.reduce((n, x) => n + x.count, 0)
+  const doneJobs = sentJobs.filter(jobDone)
+  const doneRecords = doneJobs.reduce((n, x) => n + x.count, 0)
+  const all = job.total ?? (bulk && asBulk(job).submitted ? sent : job.idsRead)
+  const pct = job.finishedAt ? 100 : bulk ? (all ? Math.min(100, (doneRecords / all) * 100) : 0) : size ? Math.min(100, (job.read.offset / size) * 100) : 0
+  const etaMs = !bulk && running && perMin > 0 && job.read.offset > 0 ? ((size - job.read.offset) / job.read.offset) * job.idsRead / perMin * 60_000 : null
   const inputName = job.input.kind === "blob" ? job.input.label : job.input.fileName
   const finished = !!job.finishedAt
   const tone = finished ? (job.failed ? "border-amber-500/50 bg-amber-500/10" : "border-border") : "border-amber-500/50 bg-amber-500/10"
   const what = job.kind === "collection"
     ? (job.fill.base.kind === "existing" ? `the collection ${job.fill.base.name}` : job.fill.numbered ? `new collections "${partName(job.fill, 1)}"…` : `a new collection "${job.fill.base.name}"`)
-    : `${job.mode === "add" ? "tag" : "remove the tag"} ${describeTag(job.tag)}`
-  const verb = running ? (job.kind === "collection" ? "Adding" : job.mode === "add" ? "Tagging" : "Removing tag") : finished ? (job.failed ? "Finished with failures" : "Finished") : "Paused"
+    : job.kind === "tag" ? `${job.mode === "add" ? "tag" : "remove the tag"} ${describeTag(job.tag)}` : describeOp(job.op)
+  const verb = running
+    ? (bulk ? (asBulk(job).submitted ? "Aprimo is running the jobs" : "Sending to Aprimo") : job.kind === "collection" ? "Adding" : job.kind === "tag" && job.mode === "add" ? "Tagging" : "Removing tag")
+    : finished ? (job.failed ? "Finished with failures" : "Finished") : "Paused"
   const Icon = running ? Loader2 : finished && !job.failed ? CheckCircle2 : AlertCircle
 
   return (
@@ -369,15 +487,34 @@ function JobPanel({ job, running, perMin, canResume, error, api, onPause, onResu
         {verb}: {inputName} → {what} on <span className="font-mono">{job.environment}</span>
       </div>
       <Progress value={pct} className="h-1.5" />
-      <div className="tabular-nums">
+      {bulk ? (
+        <div className="tabular-nums">
+          <strong>{(doneRecords - job.failed).toLocaleString()}</strong> {job.kind === "tag" ? (job.mode === "add" ? "tagged" : "untagged") : "done"}
+          {" "}· {sent.toLocaleString()}{all ? ` of ${all.toLocaleString()}` : ""} records sent in {plural(sentJobs.length, "job")} · {doneJobs.length.toLocaleString()} of {sentJobs.length.toLocaleString()} jobs finished
+          {job.failed > 0 && <span className="text-destructive"> · {job.failed.toLocaleString()} failed</span>}
+          {job.invalid > 0 && <span className="text-amber-600"> · {job.invalid.toLocaleString()} values skipped (not a record id)</span>}
+        </div>
+      ) : <div className="tabular-nums">
         {job.kind === "collection"
           ? <><strong>{job.added.toLocaleString()}</strong> added{job.already > 0 && <> · {job.already.toLocaleString()} already in the collection</>}</>
-          : <><strong>{job.changed.toLocaleString()}</strong> {job.mode === "add" ? "tagged" : "untagged"}{job.unchanged > 0 && <> · {job.unchanged.toLocaleString()} {job.mode === "add" ? "already had the tag" : "didn't have it"}</>}{job.replaced > 0 && <span className="text-amber-600"> · {job.replaced.toLocaleString()} had another value, now replaced</span>}</>}
+          : job.kind === "tag" && <><strong>{job.changed.toLocaleString()}</strong> {job.mode === "add" ? "tagged" : "untagged"}{job.unchanged > 0 && <> · {job.unchanged.toLocaleString()} {job.mode === "add" ? "already had the tag" : "didn't have it"}</>}{job.replaced > 0 && <span className="text-amber-600"> · {job.replaced.toLocaleString()} had another value, now replaced</span>}</>}
         {" "}of {job.idsRead.toLocaleString()}{job.total ? ` / ${job.total.toLocaleString()}` : ""} ids · {pct.toFixed(0)}%
         {job.failed > 0 && <span className="text-destructive"> · {job.failed.toLocaleString()} failed</span>}
         {job.invalid > 0 && <span className="text-amber-600"> · {job.invalid.toLocaleString()} values skipped (not a record id)</span>}
         {running && perMin > 0 && <span className="text-muted-foreground"> · {Math.round(perMin).toLocaleString()}/min{etaMs != null ? ` · about ${fmtDuration(etaMs)} left` : ""}</span>}
-      </div>
+      </div>}
+      {bulk && !finished && <p className="text-muted-foreground">Aprimo runs these as maintenance jobs on its own queue. Pause, or closing this page, only stops the sending and the progress checks: jobs already sent carry on. They also show in Job Log Search.</p>}
+      {job.kind === "tag" && job.fallback && <p className="text-amber-700 dark:text-amber-400">Aprimo didn&apos;t accept a bulk job ({job.fallback}), so this run updates one record at a time.</p>}
+      {bulk && sentJobs.length > 0 && (
+        <details>
+          <summary className="cursor-pointer text-muted-foreground">Jobs in Aprimo ({sentJobs.length})</summary>
+          <ul className="mt-1 space-y-0.5 tabular-nums">
+            {sentJobs.map((x, i) => (
+              <li key={x.id} className={x.failed ? "text-destructive" : ""}>Job {i + 1}: {plural(x.count, "record")} · {x.status}{x.failed ? ` · ${x.failed.toLocaleString()} failed` : ""} <span className="font-mono text-muted-foreground">{x.id}</span></li>
+            ))}
+          </ul>
+        </details>
+      )}
       {job.kind === "collection" && job.fill.parts.length > 0 && (
         <ul className="list-disc pl-4">
           {job.fill.parts.map((c) => (
@@ -550,6 +687,85 @@ function CollectionForm({ client, environment, total, hasInput, busy, onStart, c
   )
 }
 
+const MAINT_ACTIONS: Array<{ action: MaintenanceOp["action"]; label: string; note: string }> = [
+  { action: "CreatePresetCrops", label: "Create preset crops", note: "Creates the crops set up as presets in the tenant for each record's master file (as the DAM's own Create preset crops)." },
+  { action: "CreateRenditions", label: "Create renditions", note: "Creates the named renditions, as defined in the .renditionPreset setting (names are case-sensitive)." },
+  { action: "CreatePublicLinks", label: "Create public links", note: "Publishes public (CDN) links for the chosen preset on each record." },
+  { action: "DeletePublicLinks", label: "Delete public links", note: "Removes the records' public links for the chosen preset. Anything already using those URLs stops working." },
+]
+const PRESET_TYPES: Array<[PublicLinkPresetType, string]> = [["All", "All presets"], ["OriginalFile", "Original file"], ["Crop", "A crop preset"], ["Rendition", "A rendition preset"], ["AdaptiveStreaming", "Adaptive streaming"]]
+
+function MaintenanceForm({ client, environment, total, hasInput, busy, onStart }: FormProps) {
+  const [action, setAction] = useState<MaintenanceOp["action"]>("CreatePresetCrops")
+  const [presets, setPresets] = useState("")
+  const [presetType, setPresetType] = useState<PublicLinkPresetType>("All")
+  const [presetName, setPresetName] = useState("")
+  const [confirm, setConfirm] = useState(false)
+
+  const names = presets.split(/[,;\n]/).map((x) => x.trim()).filter(Boolean)
+  const needsName = presetType === "Crop" || presetType === "Rendition"
+  const op: MaintenanceOp | null =
+    action === "CreatePresetCrops" ? { action }
+      : action === "CreateRenditions" ? (names.length ? { action, presets: names } : null)
+        : needsName && !presetName.trim() ? null
+          : { action, presetType, ...(needsName ? { presetName: presetName.trim() } : {}) }
+  const ready = !!op && hasInput && !!client && !busy
+  const jobsCount = total != null ? Math.max(1, Math.ceil(total / JOB_SIZE)) : null
+  const info = MAINT_ACTIONS.find((a) => a.action === action)!
+
+  async function go() {
+    setConfirm(false)
+    if (!op) return
+    await onStart((b, input) => ({ ...b, input, kind: "maintenance", op, changed: 0, jobs: [] }))
+  }
+
+  return (
+    <div className="flex flex-col gap-3">
+      <p className="text-xs text-muted-foreground max-w-3xl">Runs one of Aprimo&apos;s maintenance actions on every record, as bulk maintenance jobs of up to {JOB_SIZE.toLocaleString()} records that Aprimo works through on its own queue, the same way the DAM&apos;s bulk actions run. No tagging or selecting in the DAM needed.</p>
+      <div className="flex flex-col gap-1.5 max-w-xl">
+        {MAINT_ACTIONS.map((a) => (
+          <label key={a.action} className="flex items-start gap-2 text-sm cursor-pointer">
+            <input type="radio" name="maint-action" checked={action === a.action} onChange={() => setAction(a.action)} disabled={busy} className="mt-1" />
+            <span>{a.label}</span>
+          </label>
+        ))}
+      </div>
+      <div className="flex flex-col gap-2 max-w-xl">
+        {action === "CreateRenditions" && <Input placeholder="Rendition preset names, comma-separated, e.g. web-large, removeBG" value={presets} onChange={(e) => setPresets(e.target.value)} disabled={busy} />}
+        {(action === "CreatePublicLinks" || action === "DeletePublicLinks") && (
+          <div className="flex flex-wrap items-center gap-2">
+            <select className="h-9 rounded-md border border-border bg-background px-2 text-sm" value={presetType} onChange={(e) => setPresetType(e.target.value as PublicLinkPresetType)} disabled={busy}>
+              {PRESET_TYPES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+            </select>
+            {needsName && <Input className="flex-1 min-w-48" placeholder={`${presetType} preset name`} value={presetName} onChange={(e) => setPresetName(e.target.value)} disabled={busy} />}
+          </div>
+        )}
+        <p className="text-[11px] text-muted-foreground">{info.note}</p>
+      </div>
+      <div>
+        <Button onClick={() => setConfirm(true)} disabled={!ready}><Wrench className="w-4 h-4" /> {info.label}{total != null ? ` for ${plural(total, "record")}` : ""}</Button>
+      </div>
+      <Dialog open={confirm} onOpenChange={setConfirm}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{op ? describeOp(op) : info.label} for {total != null ? plural(total, "record") : "the records"}?</DialogTitle>
+            <DialogDescription asChild>
+              <div className="space-y-2 text-sm">
+                <p>Sends {jobsCount != null ? plural(jobsCount, "maintenance job") : "maintenance jobs"} of up to {JOB_SIZE.toLocaleString()} records to <span className="font-mono">{environment}</span>. Aprimo runs them on its own queue, alongside other maintenance work; this card follows them to the end, and they also show in Job Log Search. Email notifications for these jobs are off.</p>
+                {action === "DeletePublicLinks" && <p className="text-destructive">Deleted public links can&apos;t be brought back: new ones get new URLs.</p>}
+              </div>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setConfirm(false)}>Cancel</Button>
+            <Button onClick={go} variant={action === "DeletePublicLinks" ? "destructive" : "default"}><Wrench className="w-4 h-4" /> Yes, send the jobs</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  )
+}
+
 const TYPE_NOTE: Record<string, string> = {
   SingleLineText: "Text: the tag replaces any value already in the field.",
   MultiLineText: "Text: the tag replaces any value already in the field.",
@@ -613,7 +829,7 @@ function TagForm({ client, api, environment, total, hasInput, busy, onStart, sug
   async function go() {
     setConfirm(false)
     if (!spec) return
-    await onStart((b, input) => ({ ...b, input, kind: "tag", tag: spec, mode: "add", changed: 0, unchanged: 0, replaced: 0 }))
+    await onStart((b, input) => ({ ...b, input, kind: "tag", tag: spec, mode: "add", changed: 0, unchanged: 0, replaced: 0, method: "bulk", jobs: [] }))
   }
   const note = field ? TYPE_NOTE[field.dataType === "OptionList" ? (field.multi ? "OptionListMulti" : "OptionListSingle") : field.dataType] : null
 
@@ -715,7 +931,7 @@ function TagForm({ client, api, environment, total, hasInput, busy, onStart, sug
             <DialogTitle>Tag {total != null ? plural(total, "record") : "the records"} with {spec ? describeTag(spec) : ""}?</DialogTitle>
             <DialogDescription asChild>
               <div className="space-y-2 text-sm">
-                <p>On <span className="font-mono">{environment}</span>, one update per record; records that already have the tag are skipped. Afterwards this card shows the DAM search that finds them, and can remove the tag again.</p>
+                <p>On <span className="font-mono">{environment}</span>, sent as bulk maintenance jobs of up to {JOB_SIZE.toLocaleString()} records that Aprimo runs on its own queue (if Aprimo won&apos;t take them, the tool updates one record at a time instead). Afterwards this card shows the DAM search that finds them, and can remove the tag again.</p>
                 <p className="text-amber-700 dark:text-amber-400">Each update saves the record: its modified date changes, the audit trail gets an entry, and any rules that run when a record is saved will run for every one of these records.</p>
                 {sample === "loading" && <p className="text-xs text-muted-foreground flex items-center gap-1.5"><Loader2 className="w-3.5 h-3.5 animate-spin" /> Checking a few of the records…</p>}
                 {sample && sample !== "loading" && sample.other > 0 && (
