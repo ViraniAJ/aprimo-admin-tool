@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react"
-import { Loader2, Search, RefreshCw, Square, CheckCircle2, AlertCircle, ExternalLink, Download, FileSpreadsheet, FolderOpen, FolderPlus, ListPlus, ChevronDown, ChevronUp } from "lucide-react"
+import { Loader2, RefreshCw, Square, ExternalLink, FileSpreadsheet, FolderOpen, ChevronDown, ChevronUp } from "lucide-react"
 import { useAprimo } from "@/aprimo"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -7,27 +7,27 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { Progress } from "@/components/ui/progress"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { toast } from "sonner"
 import { DropZone } from "@/components/ui/drop-zone"
 import { type IdImport, idsFromFile, idsFromText } from "@/lib/record-ids"
 import { type CollectionInfo, listCollections, collectionRecordIds, downloadText } from "@/lib/rendition-cleanup"
-import { type FileRule, type Want, type CollectionRef, type SlimRecord, scanSlim, matchRecords, ruleIsEmpty, searchRecordIds, lookupCollection, createStaticCollection, addToCollection, matchesToCsv, collectionUrl } from "@/lib/file-finder"
+import { type FileRule, type Want, type SlimRecord, scanSlim, matchRecords, ruleIsEmpty, searchRecordIds, lookupCollection, matchesToCsv } from "@/lib/file-finder"
 import { FacetRow, StepMarker, stepCardClass, TYPE_LABEL, type StepState } from "@/rendition-cleanup"
 import { useClassificationSource, ClassificationSourcePicker } from "@/components/classification-source"
 import type { Api } from "@/lib/metadata-export"
 import { type LargeSource, type StoredRule, countSource, collectionSource, readSample, SAMPLE } from "@/lib/large-find"
 import { canPickFiles } from "@/lib/browser-files"
-import { FindToFileCard, AddFromFileCard } from "@/large-find-cards"
+import { FindToFileCard } from "@/large-find-cards"
+import { RecordsActions } from "@/records-actions"
 import { CollectionPicker } from "@/components/collection-picker"
 
 // Additional File Finder: scan records from a collection, a search or a list of ids, find the ones that have (or
-// are missing) an additional file of a given kind, such as a particular crop, then export them to CSV or add them
-// to a static collection (an existing one, or a new one created here). Nothing is deleted or changed on the
-// records themselves; the only write is adding records to the chosen collection, after a confirmation.
+// are missing) an additional file of a given kind, such as a particular crop, then use them (records-actions.tsx):
+// add them to static collections (5,000 each, in parts), tag them with a field value or classification so one DAM
+// search finds them again, or export them to CSV. Files are never deleted here; the writes are collection
+// changes and, for tags, one field or classification per record, each after a confirmation.
 
 type SourceMode = "all" | "search" | "classification" | "collection" | "file"
-type Target = "existing" | "new"
 
 /**
  * The most records one scan reads, whatever the source. Each record is kept slim (ids, names, file types and
@@ -85,14 +85,6 @@ export function AdditionalFileFinderPage() {
   const [labels, setLabels] = useState<Set<string>>(new Set())
   const [text, setText] = useState("")
 
-  const [target, setTarget] = useState<Target>("existing")
-  const [targetCol, setTargetCol] = useState<CollectionRef | null>(null)
-  const [targetError, setTargetError] = useState<string | null>(null)
-  const [newName, setNewName] = useState("")
-  const [newDescription, setNewDescription] = useState("")
-  const [confirm, setConfirm] = useState(false)
-  const [adding, setAdding] = useState<{ done: number; total: number } | null>(null)
-  const [result, setResult] = useState<{ collection: CollectionRef; added: number; failed: Array<{ ids: string[]; error: string }> } | null>(null)
 
   useEffect(() => {
     if (!isConnected || !client) return
@@ -167,7 +159,6 @@ export function AdditionalFileFinderPage() {
   function resetScan() {
     setScans(null)
     setScanNote(null)
-    setResult(null)
     setLarge(null)
   }
 
@@ -355,10 +346,9 @@ export function AdditionalFileFinderPage() {
     if (next.has(key)) next.delete(key)
     else next.add(key)
     setter(next)
-    setResult(null)
   }
 
-  const busy = !!scanning || !!adding
+  const busy = !!scanning
   const env = connection?.environment ?? "aprimo"
   const damUrl = (recordId: string) => `https://${connection?.environment}.dam.aprimo.com/dam/contentitems/${recordId.replace(/-/g, "")}`
 
@@ -376,46 +366,21 @@ export function AdditionalFileFinderPage() {
     return c
   }
 
-  const targetReady = target === "existing" ? !!targetCol : !!newName.trim()
-  const targetName = target === "existing" ? targetCol?.name ?? "" : newName.trim()
-
-  async function runAdd() {
-    if (!client) return
-    setConfirm(false)
-    const ids = matches.map((m) => m.scan.recordId.replace(/[-{}]/g, "").toLowerCase())
-    setAdding({ done: 0, total: ids.length })
-    try {
-      let col = targetCol
-      if (target === "new") {
-        const id = await createStaticCollection(client, newName.trim(), newDescription.trim())
-        col = { id, name: newName.trim(), type: "Static" }
-        setTargetCol(col)
-        setTarget("existing")
-        setCollections((prev) => prev ? [...prev, { id, name: col!.name, type: "Static" as const, description: newDescription.trim() }].sort((a, b) => a.name.localeCompare(b.name)) : prev)
-      }
-      if (!col) return
-      const out = await addToCollection(client, col.id, ids, (done, total) => setAdding({ done, total }))
-      setResult({ collection: col, ...out })
-      const failedCount = out.failed.reduce((a, f) => a + f.ids.length, 0)
-      toast[failedCount ? "warning" : "success"](`${out.added.toLocaleString()} record${out.added === 1 ? "" : "s"} added to ${col.name}${failedCount ? `, ${failedCount} failed` : ""}`)
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e))
-    } finally {
-      setAdding(null)
-    }
-  }
+  const matchIds = useMemo(() => matches.map((m) => m.scan.recordId.replace(/[-{}]/g, "").toLowerCase()), [matches])
+  const ruleShort = () => `${want === "has" ? "Has" : "Missing"} ${labels.size ? Array.from(labels).join(" or ") : types.size ? Array.from(types).map((t) => TYPE_LABEL[t] ?? t).join(" or ") : "additional file"}`
+  const suggestedTag = `${ruleShort()} · ${new Date().toLocaleDateString("en-CA")}` // YYYY-MM-DD, local
+  const addCollection = (c: CollectionInfo) => setCollections((prev) => (prev ? [...prev.filter((x) => x.id !== c.id), c].sort((a, b) => a.name.localeCompare(b.name)) : prev))
 
   const step1: StepState = sourceReady ? "done" : "active"
   const step2: StepState = !sourceReady ? "locked" : scans && !scanning ? "done" : "active"
   const step3: StepState = !scans || !readScans.length ? "locked" : "active"
-  const step4: StepState = step3 === "locked" || !matches.length ? "locked" : result ? "done" : "active"
 
   return (
     <div className="bg-background flex flex-col">
       <main className="flex-1 w-full px-6 py-6">
         <div>
           <p className="text-muted-foreground mb-8 max-w-3xl">
-            Find the records that have, or are missing, a particular additional file, such as a specific crop, then export them to CSV or add them to a static collection. Scan a collection, a search or a list of record ids; nothing on the records is changed.
+            Find the records that have, or are missing, a particular additional file, such as a specific crop, then add them to collections, tag them so one DAM search finds them again, or export them to CSV. Scan a collection, a search or a list of record ids; their files aren&apos;t changed.
           </p>
 
           <div className="grid gap-6 lg:grid-cols-2 mb-6">
@@ -536,22 +501,21 @@ export function AdditionalFileFinderPage() {
             <Card className={`mb-6 ${stepCardClass(step3)}`}>
               <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
                 <CardTitle className="text-lg flex items-center gap-2"><StepMarker n={3} state={step3} /> {large ? "Set the rule on a sample" : "Find records"} <span className="text-muted-foreground text-sm font-normal">{matches.length.toLocaleString()} of {readScans.length.toLocaleString()} {large ? "sampled match" : "match"}</span></CardTitle>
-                {!large && <Button variant="outline" size="sm" onClick={exportCsv} disabled={!matches.length || busy}><Download className="w-4 h-4" /> Export {matches.length.toLocaleString()} to CSV</Button>}
               </CardHeader>
               <CardContent className="p-0">
                 <div className="flex flex-col gap-2 px-4 py-3 border-y border-border bg-muted/30 text-xs">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-muted-foreground w-12">Records</span>
                     {([["has", "That have"], ["missing", "That are missing"]] as const).map(([k, l]) => (
-                      <button key={k} onClick={() => { setWant(k); setResult(null) }} disabled={!!adding} className={`rounded-full border px-2.5 py-1 transition-colors ${want === k ? "bg-primary text-primary-foreground border-primary" : "bg-card border-border hover:bg-muted"}`}>{l}</button>
+                      <button key={k} onClick={() => { setWant(k) }} className={`rounded-full border px-2.5 py-1 transition-colors ${want === k ? "bg-primary text-primary-foreground border-primary" : "bg-card border-border hover:bg-muted"}`}>{l}</button>
                     ))}
                     <span className="text-muted-foreground ml-1">an additional file matching:</span>
                   </div>
-                  <FacetRow label="Type" items={typeFacet.map(([k, n]) => [k, n, TYPE_LABEL[k] ?? k] as const)} active={types} onToggle={(k) => { toggle(types, setTypes, k); setLabels(new Set()) }} onClear={() => { setTypes(new Set()); setLabels(new Set()); setResult(null) }} allLabel="Any type" disabled={!!adding} />
-                  <FacetRow label="Label" items={labelFacet.map(([k, n]) => [k, n, k] as const)} active={labels} onToggle={(k) => toggle(labels, setLabels, k)} onClear={() => { setLabels(new Set()); setResult(null) }} allLabel="Any label" disabled={!!adding} />
+                  <FacetRow label="Type" items={typeFacet.map(([k, n]) => [k, n, TYPE_LABEL[k] ?? k] as const)} active={types} onToggle={(k) => { toggle(types, setTypes, k); setLabels(new Set()) }} onClear={() => { setTypes(new Set()); setLabels(new Set()) }} allLabel="Any type" />
+                  <FacetRow label="Label" items={labelFacet.map(([k, n]) => [k, n, k] as const)} active={labels} onToggle={(k) => toggle(labels, setLabels, k)} onClear={() => { setLabels(new Set()) }} allLabel="Any label" />
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-muted-foreground w-12">Contains</span>
-                    <Input className="h-7 text-xs max-w-xs" placeholder="Text in the label or file name, e.g. 16x9" value={text} onChange={(e) => { setText(e.target.value); setResult(null) }} disabled={!!adding} />
+                    <Input className="h-7 text-xs max-w-xs" placeholder="Text in the label or file name, e.g. 16x9" value={text} onChange={(e) => { setText(e.target.value) }} />
                   </div>
                   {types.size > 0 && !typeFacet.some(([k]) => types.has(k)) && (
                     <p className="text-[11px] text-amber-600">None of the scanned records has a {Array.from(types).map((t) => (TYPE_LABEL[t] ?? t).toLowerCase()).join(" or ")} at all. Crops made from a preset can be recorded as another type (often Custom); pick Any type and filter by label instead.</p>
@@ -617,60 +581,25 @@ export function AdditionalFileFinderPage() {
             </Card>
           )}
 
-          {/* Step 4: add to a collection */}
-          {!large && <Card className={`mb-6 ${stepCardClass(step4)}`} aria-disabled={step4 === "locked"}>
-            <CardHeader><CardTitle className="text-lg flex items-center gap-2"><StepMarker n={4} state={step4} /> Add to a collection{step4 === "locked" && <span className="text-xs font-normal text-muted-foreground">Find some records first</span>}</CardTitle></CardHeader>
-            <CardContent className="flex flex-col gap-3">
-              <p className="text-sm text-muted-foreground">Adds the {matches.length.toLocaleString()} matching record{matches.length === 1 ? "" : "s"} to a static collection. Records already in it stay as they are; nothing is removed from it.</p>
-              <div className="inline-flex self-start rounded-md border border-border p-0.5 text-xs" role="tablist">
-                {([["existing", "Existing collection"], ["new", "New collection"]] as const).map(([k, l]) => (
-                  <button key={k} role="tab" aria-selected={target === k} onClick={() => { setTarget(k); setTargetError(null) }} disabled={busy} className={`rounded px-3 py-1 transition-colors ${target === k ? "bg-primary text-primary-foreground" : "hover:bg-muted"}`}>{l}</button>
-                ))}
-              </div>
-              {target === "existing" ? (
-                targetCol ? (
-                  <div className="flex items-center gap-2 rounded-md border border-border px-3 py-2 max-w-xl">
-                    <div className="min-w-0 flex-1">
-                      <a href={collectionUrl(env, targetCol.id)} target="_blank" rel="noopener noreferrer" className="text-sm font-medium truncate block hover:underline underline-offset-2" title="Open the collection in Aprimo">{targetCol.name}</a>
-                      <div className="text-xs text-muted-foreground truncate font-mono">{targetCol.id}</div>
-                    </div>
-                    <a href={collectionUrl(env, targetCol.id)} target="_blank" rel="noopener noreferrer" className="text-muted-foreground hover:text-foreground shrink-0" title="Open the collection in Aprimo"><ExternalLink className="w-3.5 h-3.5" /></a>
-                    <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => { setTargetCol(null); setResult(null) }} disabled={busy}>Change</Button>
-                  </div>
-                ) : (
-                  <div className="max-w-3xl">
-                    <CollectionPicker collections={collections} staticOnly disabled={busy} lookup={(id) => findCollection(id, true)} onPick={(c) => { setTargetCol({ id: c.id, name: c.name, type: c.type }); setResult(null) }} />
-                  </div>
-                )
-              ) : (
-                <div className="flex flex-col gap-2 max-w-xl">
-                  <Input placeholder="Collection name, e.g. Missing 16x9 crop" value={newName} onChange={(e) => setNewName(e.target.value)} disabled={busy} />
-                  <Input placeholder="Description (optional)" value={newDescription} onChange={(e) => setNewDescription(e.target.value)} disabled={busy} />
-                  <p className="text-[11px] text-muted-foreground">Creates a static collection owned by you, then adds the records to it.</p>
-                </div>
-              )}
-              {targetError && <p className="text-xs text-destructive">{targetError}</p>}
-              <div className="flex items-center gap-3">
-                <Button onClick={() => setConfirm(true)} disabled={!targetReady || !matches.length || busy}>
-                  {adding ? <><Loader2 className="w-4 h-4 animate-spin" /> Adding…</> : target === "new" ? <><FolderPlus className="w-4 h-4" /> Create and add {matches.length.toLocaleString()}</> : <><ListPlus className="w-4 h-4" /> Add {matches.length.toLocaleString()} records</>}
-                </Button>
-                {adding && <span className="text-xs text-muted-foreground tabular-nums">{adding.done.toLocaleString()} / {adding.total.toLocaleString()} records</span>}
-              </div>
-              {adding && <Progress value={(adding.done / Math.max(1, adding.total)) * 100} className="h-1 max-w-xl" />}
-              {result && (
-                <div className="text-xs flex flex-col gap-1">
-                  <span className="flex items-center gap-1 text-green-600"><CheckCircle2 className="w-3.5 h-3.5" /> {result.added.toLocaleString()} record{result.added === 1 ? "" : "s"} added to <a href={collectionUrl(env, result.collection.id)} target="_blank" rel="noopener noreferrer" className="font-medium underline underline-offset-2">{result.collection.name}</a></span>
-                  <a href={collectionUrl(env, result.collection.id)} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 self-start rounded-md border border-border px-2.5 py-1 text-xs hover:bg-muted"><ExternalLink className="w-3.5 h-3.5" /> Open collection in Aprimo</a>
-                  {result.failed.length > 0 && (
-                    <details className="text-destructive">
-                      <summary className="cursor-pointer flex items-center gap-1"><AlertCircle className="w-3.5 h-3.5" /> {result.failed.reduce((a, f) => a + f.ids.length, 0)} could not be added</summary>
-                      <ul className="mt-1 list-disc pl-4">{result.failed.map((f, i) => <li key={i}>{f.ids.length} record{f.ids.length === 1 ? "" : "s"}: {f.error}</li>)}</ul>
-                    </details>
-                  )}
-                </div>
-              )}
-            </CardContent>
-          </Card>}
+          {/* Step 4: what to do with the matches (collections in parts of 5,000, tags, CSV). */}
+          {!large && (
+            <RecordsActions
+              n={4}
+              title={matches.length ? `Use these ${matches.length.toLocaleString()} records` : "Use these records"}
+              intro={<>Add the matching records to static collections, tag them so one DAM search finds them again (for example to run a maintenance job that creates crops, renditions or public links), or export them to CSV. Nothing is removed from a collection, and the files on the records aren&apos;t changed.</>}
+              client={client}
+              api={api}
+              environment={env}
+              collections={collections}
+              onCollectionCreated={addCollection}
+              input={{ kind: "ids", ids: matchIds, label: `${matchIds.length.toLocaleString()} matching records (${sourceLabel})` }}
+              locked={step3 === "locked" || !matches.length}
+              lockedNote="Find some records first"
+              csv={{ count: matches.length, onExport: exportCsv }}
+              suggestedTag={suggestedTag}
+              visible
+            />
+          )}
 
           {/* Large mode: the chunked find replaces step 4, and an add-from-file card follows. An unfinished (or
               finished, not yet cleared) chunked find shows whatever is chosen above it. */}
@@ -687,34 +616,19 @@ export function AdditionalFileFinderPage() {
             onNeedOwnTab={handOff}
             onJobChange={(j) => setFindJobActive(!!j)}
           />
-          <AddFromFileCard
+          <RecordsActions
             n={large ? 5 : findJobActive ? 6 : 5}
+            title="Use a file of record IDs"
+            intro={<>Reads the record ids in a CSV (the file from the step above, or any CSV with a Record ID column) a piece at a time, so its size doesn&apos;t matter, and adds them to static collections of up to 5,000 or tags them. Every run resumes where it stopped.</>}
             client={client}
+            api={api}
             environment={env}
             collections={collections}
+            onCollectionCreated={addCollection}
+            input={{ kind: "file" }}
+            suggestedTag={suggestedTag}
             visible={!!large}
-            onCollectionCreated={(c) => setCollections((prev) => (prev ? [...prev, c].sort((a, b) => a.name.localeCompare(b.name)) : prev))}
           />
-
-          <Dialog open={confirm} onOpenChange={setConfirm}>
-            <DialogContent>
-              <DialogHeader>
-                <DialogTitle>Add {matches.length.toLocaleString()} record{matches.length === 1 ? "" : "s"} to {target === "new" ? "a new collection" : "the collection"}?</DialogTitle>
-                <DialogDescription asChild>
-                  <div className="space-y-2 text-sm">
-                    <p>
-                      {target === "new" ? <>Creates the static collection <strong>{targetName}</strong> on <span className="font-mono">{env}</span> and adds</> : <>Adds</>} the {matches.length.toLocaleString()} record{matches.length === 1 ? "" : "s"} that {describeRule()}{target === "existing" && <> to <strong>{targetName}</strong> on <span className="font-mono">{env}</span></>}.
-                    </p>
-                    <p>The records themselves aren&apos;t changed, and nothing already in the collection is removed. To undo, remove the records from the collection in Aprimo.</p>
-                  </div>
-                </DialogDescription>
-              </DialogHeader>
-              <DialogFooter>
-                <Button variant="outline" onClick={() => setConfirm(false)}>Cancel</Button>
-                <Button onClick={runAdd}>{target === "new" ? <FolderPlus className="w-4 h-4" /> : <ListPlus className="w-4 h-4" />} Yes, add {matches.length.toLocaleString()}</Button>
-              </DialogFooter>
-            </DialogContent>
-          </Dialog>
         </div>
       </main>
     </div>

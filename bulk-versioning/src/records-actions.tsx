@@ -1,0 +1,727 @@
+import { useEffect, useMemo, useRef, useState } from "react"
+import { Loader2, Pause, RotateCcw, X, CheckCircle2, AlertCircle, FolderOpen, FileSpreadsheet, ListPlus, FolderPlus, ExternalLink, Tag, Download, Copy, Search, Eraser } from "lucide-react"
+import type { createClient } from "aprimo-js"
+import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { Progress } from "@/components/ui/progress"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { toast } from "sonner"
+import { type Api, type LanguageInfo, loadLanguages } from "@/lib/metadata-export"
+import type { CollectionInfo } from "@/lib/rendition-cleanup"
+import { jobStore } from "@/lib/job-store"
+import { countSource } from "@/lib/large-find"
+import { type IdReadState, IdFileReader, fileSource, startIdRead } from "@/lib/id-file-reader"
+import { lookupCollection, collectionUrl } from "@/lib/file-finder"
+import { type FillState, type FillBase, COLLECTION_MAX, ADD_BATCH, CollectionFiller, newFill, describePlan, collectionIds, partName } from "@/lib/collection-parts"
+import { type TagField, type TagSpec, type TagMode, TAG_BATCH, loadTagFields, tagBatch, describeTag, tagSearch, sampleExisting } from "@/lib/record-tags"
+import { useClassificationSource } from "@/components/classification-source"
+import { StepMarker, stepCardClass, type StepState } from "@/rendition-cleanup"
+import { CollectionPicker } from "@/components/collection-picker"
+
+// Additional Files › Find records, the last step: what to do with the records found.
+//  - Add to a collection: static collections of at most 5,000 records (Aprimo's limit), in numbered parts when
+//    there are more (lib/collection-parts.ts).
+//  - Tag records: set a value in a field, or add a classification, so one DAM search finds them again, e.g. to run a
+//    maintenance job on them; and remove that tag again (lib/record-tags.ts).
+//  - Export CSV (normal finds only; a large find's file already is one).
+// The records come either from the find on this page (their ids are saved with the job, so it resumes even after a
+// reload) or from a CSV of record ids, read a slice at a time (choose the same file again to resume). Every job
+// saves its resume point after each request of 100 records.
+
+type AprimoClient = ReturnType<typeof createClient>
+
+export type RecordsInput = { kind: "ids"; ids: string[]; label: string } | { kind: "file" }
+type JobInput = { kind: "blob"; blob: Blob; label: string } | { kind: "file"; fileKey: string; fileName: string; fileSize: number }
+interface JobBase {
+  environment: string
+  input: JobInput
+  read: IdReadState
+  /** Record ids in the input, when known (counted before the start). */
+  total: number | null
+  idsRead: number
+  invalid: number
+  failed: number
+  /** The first few failure messages, for display. */
+  errors: string[]
+  startedAt: number
+  finishedAt?: number
+}
+export interface CollectionJob extends JobBase { kind: "collection"; fill: FillState; added: number; already: number }
+export interface TagJob extends JobBase { kind: "tag"; tag: TagSpec; mode: TagMode; changed: number; unchanged: number; replaced: number }
+type Job = CollectionJob | TagJob
+type Kind = Job["kind"]
+
+const jobKey = (kind: Kind, env: string, from: "file" | "ids") =>
+  kind === "collection" ? (from === "file" ? `additional-files.add:${env}` : `additional-files.add-matches:${env}`) : (from === "file" ? `additional-files.tag:${env}` : `additional-files.tag-matches:${env}`)
+const fileKeyOf = (f: File) => `${f.name}|${f.size}|${f.lastModified}`
+const idsBlob = (ids: string[]) => new Blob([`record_id\r\n${ids.join("\r\n")}\r\n`], { type: "text/csv" })
+const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`
+
+const fmtDuration = (ms: number) => {
+  const s = Math.max(0, Math.round(ms / 1000))
+  return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`
+}
+const fmtBytes = (n: number) => (n < 1024 ? `${n} B` : n < 1 << 20 ? `${(n / 1024).toFixed(1)} KB` : n < 1 << 30 ? `${(n / (1 << 20)).toFixed(1)} MB` : `${(n / (1 << 30)).toFixed(2)} GB`)
+
+/** A job saved by the add-from-file card before 0.17 (collections only): the same job in today's shape. */
+function migrate(raw: unknown): Job | null {
+  const j = raw as Record<string, any> | undefined
+  if (!j) return null
+  if (j.kind === "collection" || j.kind === "tag") return j as Job
+  if (!j.target || !j.read) return null
+  const t = j.target
+  const base: FillBase = t.kind === "existing" ? { kind: "existing", id: t.id, name: t.name } : { kind: "new", name: t.name, description: t.description ?? "" }
+  return {
+    kind: "collection", environment: j.environment, input: { kind: "file", fileKey: j.fileKey, fileName: j.fileName, fileSize: j.fileSize },
+    read: j.read, total: null, idsRead: j.idsRead ?? 0, invalid: j.invalid ?? 0, failed: j.failed ?? 0, errors: j.errors ?? [],
+    startedAt: j.startedAt ?? Date.now(), finishedAt: j.finishedAt, added: j.added ?? 0, already: 0,
+    fill: {
+      base, perPart: Math.min(COLLECTION_MAX, t.split && t.every > 0 ? t.every : COLLECTION_MAX), numbered: !!t.split,
+      parts: (j.collections ?? []).map((c: { id: string; name: string; count: number }) => ({ id: c.id, name: c.name, added: c.count, size: c.count })),
+    },
+  }
+}
+
+/** Records (or ids) per minute over the last 30 seconds. */
+function useRate() {
+  const samples = useRef<Array<[number, number]>>([])
+  const [perMin, setPerMin] = useState(0)
+  return {
+    perMin,
+    reset() { samples.current = []; setPerMin(0) },
+    add(n: number) {
+      const now = Date.now()
+      const s = samples.current
+      s.push([now, n])
+      while (s.length > 1 && now - s[0][0] > 30_000) s.shift()
+      if (s.length > 1 && now > s[0][0]) setPerMin(((n - s[0][1]) / (now - s[0][0])) * 60_000)
+    },
+  }
+}
+
+function useLeaveWarning(active: boolean) {
+  useEffect(() => {
+    if (!active) return
+    const warn = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = "" }
+    window.addEventListener("beforeunload", warn)
+    return () => window.removeEventListener("beforeunload", warn)
+  }, [active])
+}
+
+/** Counts the record ids in a file (a quick local read). */
+async function countIds(f: Blob): Promise<{ ids: number; invalid: number }> {
+  const reader = new IdFileReader(fileSource(f), startIdRead())
+  let ids = 0
+  let invalid = 0
+  for (;;) {
+    const b = await reader.next(20_000)
+    ids += b.ids.length
+    invalid += b.invalid
+    if (b.done) return { ids, invalid }
+  }
+}
+
+async function firstIds(f: Blob, n: number): Promise<string[]> {
+  return (await new IdFileReader(fileSource(f), startIdRead()).next(n)).ids
+}
+
+export function RecordsActions(props: {
+  n: number
+  title: string
+  intro: React.ReactNode
+  client: AprimoClient | null
+  api: Api
+  environment: string
+  collections: CollectionInfo[] | null
+  onCollectionCreated?: (c: CollectionInfo) => void
+  input: RecordsInput
+  /** No records to act on yet (the card still shows a saved job). */
+  locked?: boolean
+  lockedNote?: string
+  /** Offers an Export CSV tab. */
+  csv?: { count: number; onExport: () => void }
+  /** A suggested tag value, e.g. "Missing Crop · 2026-12-01". */
+  suggestedTag: string
+  /** Hide the card unless a job is saved. */
+  visible: boolean
+}) {
+  const { client, api, environment, input } = props
+  const from = input.kind
+  const [tab, setTab] = useState<Kind | "csv">("collection")
+  const [file, setFile] = useState<File | null>(null)
+  const [fileCount, setFileCount] = useState<{ ids: number; invalid: number } | "counting" | null>(null)
+  const fileInput = useRef<HTMLInputElement>(null)
+  const [jobs, setJobs] = useState<Partial<Record<Kind, Job | null>>>({})
+  const [running, setRunning] = useState<Kind | null>(null)
+  const [runError, setRunError] = useState<string | null>(null)
+  const stopRef = useRef(false)
+  const rate = useRate()
+  useLeaveWarning(!!running)
+
+  useEffect(() => {
+    if (!environment) return
+    let cancelled = false
+    setJobs({})
+    for (const kind of ["collection", "tag"] as const) {
+      jobStore.get(jobKey(kind, environment, from)).then(
+        (j) => !cancelled && setJobs((prev) => ({ ...prev, [kind]: migrate(j) })),
+        () => !cancelled && setJobs((prev) => ({ ...prev, [kind]: null })),
+      )
+    }
+    return () => { cancelled = true }
+  }, [environment, from])
+
+  // A saved job decides the tab shown first.
+  const loaded = jobs.collection !== undefined && jobs.tag !== undefined
+  const pickedTab = useRef(false)
+  useEffect(() => {
+    if (!loaded || pickedTab.current) return
+    pickedTab.current = true
+    if (!jobs.collection && jobs.tag) setTab("tag")
+  }, [loaded]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  async function chooseFile(f: File | null) {
+    setFile(f)
+    setFileCount(null)
+    if (!f) return
+    setFileCount("counting")
+    try { setFileCount(await countIds(f)) } catch (e) { setFileCount(null); toast.error(e instanceof Error ? e.message : String(e)) }
+  }
+
+  /** The ids to act on now: this page's matches, or the chosen file. */
+  const total = input.kind === "ids" ? input.ids.length : fileCount && fileCount !== "counting" ? fileCount.ids : null
+  const freshInput = (): { input: JobInput; blob: Blob } | null => {
+    if (input.kind === "ids") {
+      const blob = idsBlob(input.ids)
+      return { input: { kind: "blob", blob, label: input.label }, blob }
+    }
+    if (!file) return null
+    return { input: { kind: "file", fileKey: fileKeyOf(file), fileName: file.name, fileSize: file.size }, blob: file }
+  }
+  const blobOf = (j: Job): Blob | null => (j.input.kind === "blob" ? j.input.blob : file && fileKeyOf(file) === j.input.fileKey ? file : null)
+
+  async function store(j: Job) {
+    await jobStore.put(jobKey(j.kind, environment, from), j)
+    setJobs((prev) => ({ ...prev, [j.kind]: j }))
+  }
+  async function clear(kind: Kind) {
+    if (running === kind) stopRef.current = true
+    await jobStore.remove(jobKey(kind, environment, from)).catch(() => {})
+    setJobs((prev) => ({ ...prev, [kind]: null }))
+    setRunError(null)
+  }
+
+  /** Runs (or resumes) a job to the end, Pause, or an error. */
+  async function run(start: Job) {
+    if (!client) return
+    const blob = blobOf(start)
+    if (!blob) return
+    setRunError(null)
+    setRunning(start.kind)
+    stopRef.current = false
+    rate.reset()
+    let cur: Job = start
+    const save = async (j: Job) => { cur = j; await store(j) }
+    try {
+      const reader = new IdFileReader(fileSource(blob), cur.read)
+      const filler = cur.kind === "collection"
+        ? new CollectionFiller(client, cur.fill, (fill) => save({ ...(cur as CollectionJob), fill }), (c) => props.onCollectionCreated?.({ ...c, type: "Static" }))
+        : null
+      while (!stopRef.current) {
+        const batch = await reader.next(cur.kind === "collection" ? ADD_BATCH : TAG_BATCH)
+        const common = { read: batch.state, idsRead: cur.idsRead + batch.ids.length, invalid: cur.invalid + batch.invalid, finishedAt: batch.done ? Date.now() : undefined }
+        if (cur.kind === "collection" && filler) {
+          const o = batch.ids.length ? await filler.add(batch.ids) : { added: 0, already: 0, failed: 0, errors: [] }
+          await save({ ...cur, ...common, fill: filler.state, added: cur.added + o.added, already: cur.already + o.already, failed: cur.failed + o.failed, errors: [...cur.errors, ...o.errors].slice(0, 20) })
+        } else if (cur.kind === "tag") {
+          const o = batch.ids.length ? await tagBatch(client, api, batch.ids, cur.tag, cur.mode) : { changed: 0, unchanged: 0, replaced: 0, failed: 0, errors: [] }
+          await save({ ...cur, ...common, changed: cur.changed + o.changed, unchanged: cur.unchanged + o.unchanged, replaced: cur.replaced + o.replaced, failed: cur.failed + o.failed, errors: [...cur.errors, ...o.errors].slice(0, 20) })
+        }
+        rate.add(cur.idsRead)
+        if (batch.done) {
+          const j = cur
+          if (j.kind === "collection") toast[j.failed ? "warning" : "success"](`${plural(j.added, "record")} added${j.failed ? `, ${j.failed.toLocaleString()} failed` : ""}`)
+          else toast[j.failed ? "warning" : "success"](`${plural(j.changed, "record")} ${j.mode === "add" ? "tagged" : "untagged"}${j.failed ? `, ${j.failed.toLocaleString()} failed` : ""}`)
+          break
+        }
+      }
+    } catch (e) {
+      setRunError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setRunning(null)
+    }
+  }
+
+  async function start(make: (base: Omit<JobBase, "input">, input: JobInput) => Job) {
+    const fresh = freshInput()
+    if (!fresh) return
+    const base = { environment, read: startIdRead(), total, idsRead: 0, invalid: 0, failed: 0, errors: [], startedAt: Date.now() }
+    const job = make(base, fresh.input)
+    await store(job)
+    await run(job)
+  }
+
+  const anyJob = !!(jobs.collection || jobs.tag)
+  if (!props.visible && !anyJob) return null
+  const job = tab === "csv" ? null : jobs[tab]
+  const step: StepState = props.locked && !anyJob ? "locked" : job?.finishedAt && !job.failed ? "done" : "active"
+  const tabs: Array<[Kind | "csv", string]> = [["collection", "Add to a collection"], ["tag", "Tag records"], ...(props.csv ? [["csv", "Export CSV"] as [Kind | "csv", string]] : [])]
+  const hasInput = input.kind === "ids" ? input.ids.length > 0 : !!file && typeof fileCount === "object" && !!fileCount?.ids
+  const shared = { client, api, environment, total, hasInput: hasInput && !props.locked, busy: !!running, onStart: start }
+
+  return (
+    <Card className={`mb-6 ${stepCardClass(step)}`} aria-disabled={step === "locked"}>
+      <CardHeader>
+        <CardTitle className="text-lg flex items-center gap-2"><StepMarker n={props.n} state={step} /> {props.title}{step === "locked" && props.lockedNote && <span className="text-xs font-normal text-muted-foreground">{props.lockedNote}</span>}</CardTitle>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-3">
+        <div className="text-sm text-muted-foreground max-w-3xl">{props.intro}</div>
+
+        {input.kind === "file" && (
+          <>
+            <input ref={fileInput} type="file" accept=".csv,.tsv,.txt" className="hidden" onChange={(e) => { chooseFile(e.target.files?.[0] ?? null); e.target.value = "" }} />
+            <div className="flex items-center gap-2 max-w-3xl">
+              {file ? (
+                <div className="flex items-start gap-2 rounded-md border border-border px-3 py-2 flex-1 min-w-0">
+                  <FileSpreadsheet className="w-4 h-4 mt-0.5 text-muted-foreground shrink-0" />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-medium truncate">{file.name}</div>
+                    <div className="text-xs text-muted-foreground">
+                      {fmtBytes(file.size)} · {fileCount === "counting" ? <><Loader2 className="inline w-3 h-3 animate-spin" /> counting record ids…</> : fileCount ? <>{plural(fileCount.ids, "record id")}{fileCount.invalid ? `, ${fileCount.invalid.toLocaleString()} other values skipped` : ""}</> : null}
+                    </div>
+                  </div>
+                  <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => fileInput.current?.click()} disabled={!!running}>Change</Button>
+                </div>
+              ) : (
+                <Button variant="outline" onClick={() => fileInput.current?.click()} disabled={!!running}><FolderOpen className="w-4 h-4" /> Choose a CSV of record ids…</Button>
+              )}
+            </div>
+          </>
+        )}
+
+        <div className="inline-flex self-start rounded-md border border-border p-0.5 text-xs" role="tablist">
+          {tabs.map(([k, l]) => (
+            <button key={k} role="tab" aria-selected={tab === k} onClick={() => { setTab(k); setRunError(null) }} className={`rounded px-3 py-1 transition-colors inline-flex items-center gap-1 ${tab === k ? "bg-primary text-primary-foreground" : "hover:bg-muted"}`}>
+              {l}{k !== "csv" && jobs[k] && !jobs[k]!.finishedAt && <span className="h-1.5 w-1.5 rounded-full bg-amber-500" title="A run is paused here" />}
+            </button>
+          ))}
+        </div>
+
+        {tab === "csv" && props.csv && (
+          <div className="flex flex-col gap-2">
+            <p className="text-xs text-muted-foreground max-w-3xl">One row per matching record: id, title, master file, the matching additional files and a link to the record. The file works as the input for other tools too, such as a bulk change from a list of record ids.</p>
+            <div><Button variant="outline" onClick={props.csv.onExport} disabled={!props.csv.count || !!running}><Download className="w-4 h-4" /> Export {props.csv.count.toLocaleString()} to CSV</Button></div>
+          </div>
+        )}
+
+        {tab !== "csv" && job && (
+          <JobPanel
+            job={job}
+            running={running === job.kind}
+            perMin={rate.perMin}
+            canResume={!!blobOf(job) && !!client && !running}
+            error={running ? null : runError}
+            api={api}
+            onPause={() => { stopRef.current = true }}
+            onResume={() => run(job)}
+            onClear={() => clear(job.kind)}
+            onRemoveTag={job.kind === "tag" && job.mode === "add" && blobOf(job) ? () => {
+              // The same records again, from the start, taking the tag off.
+              const again: TagJob = { ...job, mode: "remove", read: startIdRead(), idsRead: 0, invalid: 0, failed: 0, errors: [], changed: 0, unchanged: 0, replaced: 0, startedAt: Date.now(), finishedAt: undefined }
+              store(again).then(() => run(again))
+            } : undefined}
+          />
+        )}
+
+        {tab === "collection" && !job && loaded && <CollectionForm {...shared} collections={props.collections} ids={input.kind === "ids" ? input.ids : null} />}
+        {tab === "tag" && !job && loaded && <TagForm {...shared} suggested={props.suggestedTag} sampleIds={async () => { const f = freshInput(); return f ? firstIds(f.blob, 25) : [] }} />}
+      </CardContent>
+    </Card>
+  )
+}
+
+// ── Running / finished job ─────────────────────────────────────────────────────
+
+function JobPanel({ job, running, perMin, canResume, error, api, onPause, onResume, onClear, onRemoveTag }: {
+  job: Job; running: boolean; perMin: number; canResume: boolean; error: string | null; api: Api
+  onPause: () => void; onResume: () => void; onClear: () => void; onRemoveTag?: () => void
+}) {
+  const size = job.input.kind === "blob" ? job.input.blob.size : job.input.fileSize
+  const pct = job.finishedAt ? 100 : size ? Math.min(100, (job.read.offset / size) * 100) : 0
+  const etaMs = running && perMin > 0 && job.read.offset > 0 ? ((size - job.read.offset) / job.read.offset) * job.idsRead / perMin * 60_000 : null
+  const inputName = job.input.kind === "blob" ? job.input.label : job.input.fileName
+  const finished = !!job.finishedAt
+  const tone = finished ? (job.failed ? "border-amber-500/50 bg-amber-500/10" : "border-border") : "border-amber-500/50 bg-amber-500/10"
+  const what = job.kind === "collection"
+    ? (job.fill.base.kind === "existing" ? `the collection ${job.fill.base.name}` : job.fill.numbered ? `new collections "${partName(job.fill, 1)}"…` : `a new collection "${job.fill.base.name}"`)
+    : `${job.mode === "add" ? "tag" : "remove the tag"} ${describeTag(job.tag)}`
+  const verb = running ? (job.kind === "collection" ? "Adding" : job.mode === "add" ? "Tagging" : "Removing tag") : finished ? (job.failed ? "Finished with failures" : "Finished") : "Paused"
+  const Icon = running ? Loader2 : finished && !job.failed ? CheckCircle2 : AlertCircle
+
+  return (
+    <div className={`flex flex-col gap-2 rounded-lg border px-4 py-3 text-xs max-w-3xl ${tone}`}>
+      <div className="font-medium">
+        <Icon className={`inline w-3.5 h-3.5 mr-1 -mt-0.5 ${running ? "animate-spin" : finished && !job.failed ? "text-green-600" : "text-amber-600"}`} />
+        {verb}: {inputName} → {what} on <span className="font-mono">{job.environment}</span>
+      </div>
+      <Progress value={pct} className="h-1.5" />
+      <div className="tabular-nums">
+        {job.kind === "collection"
+          ? <><strong>{job.added.toLocaleString()}</strong> added{job.already > 0 && <> · {job.already.toLocaleString()} already in the collection</>}</>
+          : <><strong>{job.changed.toLocaleString()}</strong> {job.mode === "add" ? "tagged" : "untagged"}{job.unchanged > 0 && <> · {job.unchanged.toLocaleString()} {job.mode === "add" ? "already had the tag" : "didn't have it"}</>}{job.replaced > 0 && <span className="text-amber-600"> · {job.replaced.toLocaleString()} had another value, now replaced</span>}</>}
+        {" "}of {job.idsRead.toLocaleString()}{job.total ? ` / ${job.total.toLocaleString()}` : ""} ids · {pct.toFixed(0)}%
+        {job.failed > 0 && <span className="text-destructive"> · {job.failed.toLocaleString()} failed</span>}
+        {job.invalid > 0 && <span className="text-amber-600"> · {job.invalid.toLocaleString()} values skipped (not a record id)</span>}
+        {running && perMin > 0 && <span className="text-muted-foreground"> · {Math.round(perMin).toLocaleString()}/min{etaMs != null ? ` · about ${fmtDuration(etaMs)} left` : ""}</span>}
+      </div>
+      {job.kind === "collection" && job.fill.parts.length > 0 && (
+        <ul className="list-disc pl-4">
+          {job.fill.parts.map((c) => (
+            <li key={c.id}>
+              <a href={collectionUrl(job.environment, c.id)} target="_blank" rel="noopener noreferrer" className="font-semibold underline underline-offset-2" title="Open the collection in Aprimo">{c.name}</a>
+              <ExternalLink className="inline w-3 h-3 ml-0.5 -mt-0.5 text-muted-foreground" />: {plural(c.added, "record")} added · {c.size.toLocaleString()} of {job.fill.perPart.toLocaleString()} in it{c.full ? " (full)" : ""}
+            </li>
+          ))}
+        </ul>
+      )}
+      {job.kind === "tag" && finished && job.mode === "add" && job.changed + job.unchanged > 0 && <SearchCheck api={api} tag={job.tag} expected={job.changed + job.unchanged} />}
+      {job.errors.length > 0 && <details className="text-destructive"><summary className="cursor-pointer">Failures{job.failed > job.errors.length ? ` (first ${job.errors.length})` : ""}</summary><ul className="list-disc pl-4">{job.errors.map((e, i) => <li key={i}>{e}</li>)}</ul></details>}
+      {error && <p className="text-destructive">{error}</p>}
+      <div className="flex flex-wrap items-center gap-2">
+        {running && <Button size="sm" variant="outline" onClick={onPause}><Pause className="w-4 h-4" /> Pause</Button>}
+        {!running && !finished && <Button size="sm" onClick={onResume} disabled={!canResume}><RotateCcw className="w-4 h-4" /> Resume</Button>}
+        {!running && finished && onRemoveTag && <Button size="sm" variant="outline" onClick={onRemoveTag}><Eraser className="w-4 h-4" /> Remove this tag again</Button>}
+        {!running && <Button size="sm" variant="ghost" onClick={onClear}><X className="w-4 h-4" /> {finished ? "Clear" : "Discard"}</Button>}
+        {!running && !finished && !canResume && job.input.kind === "file" && <span className="text-muted-foreground">Choose <strong>{job.input.fileName}</strong> ({fmtBytes(job.input.fileSize)}) above to resume, or Discard.</span>}
+        {!running && finished && job.kind === "tag" && job.mode === "add" && !onRemoveTag && job.input.kind === "file" && <span className="text-muted-foreground">To remove the tag again, choose <strong>{job.input.fileName}</strong> above.</span>}
+      </div>
+    </div>
+  )
+}
+
+/** The DAM search for a tag, with a button that runs it and compares the count. */
+function SearchCheck({ api, tag, expected }: { api: Api; tag: TagSpec; expected: number }) {
+  const expr = tagSearch(tag)
+  const [state, setState] = useState<{ count?: number; error?: string; checking?: boolean }>({})
+  async function check() {
+    setState({ checking: true })
+    try { setState({ count: await countSource(api, { kind: "search", expression: expr }) }) } catch (e) { setState({ error: e instanceof Error ? e.message : String(e) }) }
+  }
+  return (
+    <div className="flex flex-col gap-1.5 rounded-md border border-border bg-background/60 px-3 py-2">
+      <div className="text-muted-foreground">Find these records in the DAM with this search, then select all and run the maintenance job:</div>
+      <div className="flex items-center gap-2">
+        <code className="font-mono text-[11px] bg-muted rounded px-1.5 py-0.5 break-all flex-1">{expr}</code>
+        <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => navigator.clipboard.writeText(expr).then(() => toast.success("Search copied"))}><Copy className="w-3.5 h-3.5" /> Copy</Button>
+        <Button size="sm" variant="outline" className="h-7 text-xs" onClick={check} disabled={state.checking}>{state.checking ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />} Check the count</Button>
+      </div>
+      {state.count != null && (
+        state.count >= expected
+          ? <span className="text-green-600">The search finds {plural(state.count, "record")}{state.count > expected ? ` (${(state.count - expected).toLocaleString()} more than this run tagged: other records had the tag already)` : ", the same as this run tagged"}.</span>
+          : <span className="text-amber-600">The search finds {plural(state.count, "record")} so far, of the {expected.toLocaleString()} tagged. The search index can take a few minutes to catch up; check again shortly.</span>
+      )}
+      {state.error && <span className="text-destructive">The search failed: {state.error}. The field may not be searchable this way; search for it in the DAM instead.</span>}
+    </div>
+  )
+}
+
+// ── New job forms ──────────────────────────────────────────────────────────────
+
+interface FormProps {
+  client: AprimoClient | null
+  api: Api
+  environment: string
+  total: number | null
+  hasInput: boolean
+  busy: boolean
+  onStart: (make: (base: Omit<JobBase, "input">, input: JobInput) => Job) => Promise<void>
+}
+
+function CollectionForm({ client, environment, total, hasInput, busy, onStart, collections, ids }: FormProps & { collections: CollectionInfo[] | null; ids: string[] | null }) {
+  const [target, setTarget] = useState<"new" | "existing">("new")
+  const [name, setName] = useState("")
+  const [description, setDescription] = useState("")
+  const [per, setPer] = useState(String(COLLECTION_MAX))
+  const [existing, setExisting] = useState<{ id: string; name: string } | null>(null)
+  const [existingSize, setExistingSize] = useState<number | null | "loading">(null)
+  /** Of this page's records, how many the existing collection already holds (they are skipped). */
+  const [overlap, setOverlap] = useState(0)
+  const [sizeError, setSizeError] = useState<string | null>(null)
+  const [confirm, setConfirm] = useState(false)
+
+  const perN = Math.floor(Number(per.replace(/[,\s]/g, "")))
+  const perValid = Number.isFinite(perN) && perN >= 1 && perN <= COLLECTION_MAX
+  const base: FillBase | null = target === "existing" ? (existing ? { kind: "existing", ...existing } : null) : name.trim() ? { kind: "new", name: name.trim(), description: description.trim() } : null
+  const sizeKnown = target === "new" || typeof existingSize === "number"
+  const ready = !!base && perValid && sizeKnown && hasInput && !!client && !busy
+  const toAdd = total != null ? Math.max(0, total - (target === "existing" ? overlap : 0)) : null
+  const plan = base && perValid && toAdd != null && sizeKnown
+    ? `${target === "existing" && overlap ? `${plural(overlap, "of these records is", "of these records are")} already in ${existing?.name} and will be skipped. ` : ""}${describePlan(newFill(base, perN, toAdd), toAdd, typeof existingSize === "number" ? existingSize : 0)}`
+    : null
+
+  async function pick(c: { id: string; name: string }) {
+    setExisting(c)
+    setExistingSize("loading")
+    setOverlap(0)
+    setSizeError(null)
+    try {
+      const have = await collectionIds(client!, c.id)
+      setOverlap(ids ? ids.reduce((n, id) => n + (have.has(id) ? 1 : 0), 0) : 0)
+      setExistingSize(have.size)
+    } catch (e) { setExistingSize(null); setSizeError(e instanceof Error ? e.message : String(e)) }
+  }
+  async function findStatic(id: string) {
+    if (!client) throw new Error("Not signed in")
+    const c = await lookupCollection(client, id)
+    if (c.type !== "Static") throw new Error(`"${c.name}" is a dynamic collection. Records can only be added to a static one.`)
+    return c
+  }
+  async function go() {
+    setConfirm(false)
+    if (!base) return
+    const fill = newFill(base, perN, toAdd, typeof existingSize === "number" ? existingSize : 0)
+    await onStart((b, input) => ({ ...b, input, kind: "collection", fill, added: 0, already: 0 }))
+  }
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="inline-flex self-start rounded-md border border-border p-0.5 text-xs" role="tablist">
+        {([["new", "New collection"], ["existing", "Existing collection"]] as const).map(([k, l]) => (
+          <button key={k} role="tab" aria-selected={target === k} onClick={() => setTarget(k)} disabled={busy} className={`rounded px-3 py-1 transition-colors ${target === k ? "bg-primary text-primary-foreground" : "hover:bg-muted"}`}>{l}</button>
+        ))}
+      </div>
+      {target === "new" ? (
+        <div className="flex flex-col gap-2 max-w-xl">
+          <Input placeholder="Collection name, e.g. Missing 16x9 crop" value={name} onChange={(e) => setName(e.target.value)} disabled={busy} />
+          <Input placeholder="Description (optional)" value={description} onChange={(e) => setDescription(e.target.value)} disabled={busy} />
+        </div>
+      ) : existing ? (
+        <div className="flex items-center gap-2 rounded-md border border-border px-3 py-2 max-w-xl">
+          <div className="min-w-0 flex-1">
+            <a href={collectionUrl(environment, existing.id)} target="_blank" rel="noopener noreferrer" className="text-sm font-medium truncate block hover:underline underline-offset-2" title="Open the collection in Aprimo">{existing.name}</a>
+            <div className="text-xs text-muted-foreground truncate">
+              {existingSize === "loading" ? <><Loader2 className="inline w-3 h-3 animate-spin" /> Reading how many records it holds…</> : typeof existingSize === "number" ? <>{existingSize.toLocaleString()} of {COLLECTION_MAX.toLocaleString()} records · room for {Math.max(0, COLLECTION_MAX - existingSize).toLocaleString()}</> : <span className="font-mono">{existing.id}</span>}
+            </div>
+          </div>
+          <a href={collectionUrl(environment, existing.id)} target="_blank" rel="noopener noreferrer" className="text-muted-foreground hover:text-foreground shrink-0" title="Open the collection in Aprimo"><ExternalLink className="w-3.5 h-3.5" /></a>
+          <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => { setExisting(null); setExistingSize(null) }} disabled={busy}>Change</Button>
+        </div>
+      ) : (
+        <div className="max-w-3xl">
+          <CollectionPicker collections={collections} staticOnly disabled={busy} lookup={findStatic} onPick={(c) => pick({ id: c.id, name: c.name })} />
+        </div>
+      )}
+      {sizeError && <p className="text-xs text-destructive">Couldn&apos;t read the collection: {sizeError}</p>}
+      <label className="flex flex-wrap items-center gap-2 text-xs">
+        Up to
+        <Input className="h-7 w-24 text-xs tabular-nums" value={per} onChange={(e) => setPer(e.target.value)} disabled={busy} inputMode="numeric" />
+        records per collection
+        <span className="text-muted-foreground">(Aprimo holds at most {COLLECTION_MAX.toLocaleString()} in one static collection)</span>
+      </label>
+      {!perValid && <p className="text-xs text-destructive">Enter a number from 1 to {COLLECTION_MAX.toLocaleString()}.</p>}
+      {plan && <p className="text-xs rounded-md bg-muted/60 px-3 py-2 max-w-3xl">{plan}</p>}
+      <div>
+        <Button onClick={() => setConfirm(true)} disabled={!ready}>
+          {target === "new" ? <><FolderPlus className="w-4 h-4" /> Create and add{total != null ? ` ${total.toLocaleString()}` : ""}</> : <><ListPlus className="w-4 h-4" /> Add{total != null ? ` ${total.toLocaleString()}` : ""} records</>}
+        </Button>
+      </div>
+      <Dialog open={confirm} onOpenChange={setConfirm}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Add {total != null ? plural(total, "record") : "the records"} to {target === "new" ? "new collections" : existing?.name}?</DialogTitle>
+            <DialogDescription asChild>
+              <div className="space-y-2 text-sm">
+                <p>{plan} On <span className="font-mono">{environment}</span>.</p>
+                <p>The records themselves aren&apos;t changed, and nothing already in a collection is removed. Records already in the collection being filled are skipped. To undo, remove the records from the collections in Aprimo.</p>
+              </div>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setConfirm(false)}>Cancel</Button>
+            <Button onClick={go}>{target === "new" ? <FolderPlus className="w-4 h-4" /> : <ListPlus className="w-4 h-4" />} Yes, add them</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  )
+}
+
+const TYPE_NOTE: Record<string, string> = {
+  SingleLineText: "Text: the tag replaces any value already in the field.",
+  MultiLineText: "Text: the tag replaces any value already in the field.",
+  TextList: "Text list: the tag is added; other values stay.",
+  OptionListSingle: "Option list (one option): the tag replaces the option chosen now.",
+  OptionListMulti: "Option list (several options): the option is added; others stay.",
+}
+
+function TagForm({ client, api, environment, total, hasInput, busy, onStart, suggested, sampleIds }: FormProps & { suggested: string; sampleIds: () => Promise<string[]> }) {
+  const [kind, setKind] = useState<"field" | "classification">("field")
+  const [fields, setFields] = useState<TagField[] | null>(null)
+  const [languages, setLanguages] = useState<LanguageInfo[] | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [query, setQuery] = useState("")
+  const [field, setField] = useState<TagField | null>(null)
+  const [value, setValue] = useState(suggested)
+  const [optionId, setOptionId] = useState("")
+  const [languageId, setLanguageId] = useState("")
+  const classes = useClassificationSource(client, kind === "classification")
+  const [classQuery, setClassQuery] = useState("")
+  const [classPick, setClassPick] = useState<{ id: string; label: string } | null>(null)
+  const [confirm, setConfirm] = useState(false)
+  const [sample, setSample] = useState<{ checked: number; other: number; same: number; example: string | null } | "loading" | null>(null)
+
+  useEffect(() => { setValue((v) => v || suggested) }, [suggested])
+  useEffect(() => {
+    if (!client || fields) return
+    let cancelled = false
+    Promise.all([loadTagFields(client), loadLanguages(client)])
+      .then(([f, l]) => { if (!cancelled) { setFields(f); setLanguages(l); setLanguageId(l[0]?.id ?? "") } })
+      .catch((e) => !cancelled && setLoadError(e instanceof Error ? e.message : String(e)))
+    return () => { cancelled = true }
+  }, [client, fields])
+
+  const shown = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    return (fields ?? []).filter((f) => !q || f.label.toLowerCase().includes(q) || f.name.toLowerCase().includes(q)).slice(0, 50)
+  }, [fields, query])
+  const classShown = useMemo(() => {
+    const q = classQuery.trim().toLowerCase()
+    if (!q) return []
+    return (classes.nodes ?? []).map((c) => ({ id: c.id, label: c.labels?.[0]?.value ?? c.name, path: (c as { namePath?: string; labelPath?: string }).labelPath ?? (c as { namePath?: string }).namePath ?? "" }))
+      .filter((c) => c.label.toLowerCase().includes(q) || c.path.toLowerCase().includes(q)).slice(0, 30)
+  }, [classes.nodes, classQuery])
+
+  const spec: TagSpec | null = kind === "classification"
+    ? (classPick ? { kind: "classification", id: classPick.id, label: classPick.label } : null)
+    : field && (field.dataType === "OptionList" ? !!optionId : !!value.trim()) && (!field.localized || !!languageId)
+      ? { kind: "field", field, languageId, value: field.dataType === "OptionList" ? field.options.find((o) => o.id === optionId)?.name ?? "" : value.trim(), optionId: field.dataType === "OptionList" ? optionId : undefined }
+      : null
+  const ready = !!spec && hasInput && !!client && !busy
+
+  async function openConfirm() {
+    if (!spec) return
+    setConfirm(true)
+    setSample(null)
+    if (spec.kind !== "field") return
+    setSample("loading")
+    try { setSample(await sampleExisting(api, await sampleIds(), spec)) } catch { setSample(null) }
+  }
+  async function go() {
+    setConfirm(false)
+    if (!spec) return
+    await onStart((b, input) => ({ ...b, input, kind: "tag", tag: spec, mode: "add", changed: 0, unchanged: 0, replaced: 0 }))
+  }
+  const note = field ? TYPE_NOTE[field.dataType === "OptionList" ? (field.multi ? "OptionListMulti" : "OptionListSingle") : field.dataType] : null
+
+  return (
+    <div className="flex flex-col gap-3">
+      <p className="text-xs text-muted-foreground max-w-3xl">Puts a value in a field (or adds a classification) on every record, so one search in the DAM finds them all again, for example to select them and run a maintenance job such as creating crops, renditions or public links. Use a field set aside for this if you can.</p>
+      <div className="inline-flex self-start rounded-md border border-border p-0.5 text-xs" role="tablist">
+        {([["field", "A field"], ["classification", "A classification"]] as const).map(([k, l]) => (
+          <button key={k} role="tab" aria-selected={kind === k} onClick={() => setKind(k)} disabled={busy} className={`rounded px-3 py-1 transition-colors ${kind === k ? "bg-primary text-primary-foreground" : "hover:bg-muted"}`}>{l}</button>
+        ))}
+      </div>
+
+      {kind === "field" ? (
+        <div className="flex flex-col gap-2 max-w-xl">
+          {field ? (
+            <div className="flex items-center gap-2 rounded-md border border-border px-3 py-2">
+              <Tag className="w-4 h-4 text-muted-foreground shrink-0" />
+              <div className="min-w-0 flex-1"><div className="text-sm font-medium truncate">{field.label}</div><div className="text-xs text-muted-foreground truncate"><span className="font-mono">{field.name}</span> · {field.dataType}{field.dataType === "OptionList" && field.multi ? " (several options)" : ""}{field.localized ? " · per language" : ""}</div></div>
+              <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => { setField(null); setOptionId("") }} disabled={busy}>Change</Button>
+            </div>
+          ) : (
+            <>
+              <div className="relative">
+                <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+                <Input className="pl-8" placeholder={fields ? `Search ${fields.length.toLocaleString()} fields that can hold a tag…` : "Loading fields…"} value={query} onChange={(e) => setQuery(e.target.value)} disabled={busy || !fields} />
+              </div>
+              <div className="max-h-64 overflow-y-auto divide-y divide-border rounded-md border border-border">
+                {!fields && !loadError && <div className="text-xs text-muted-foreground px-3 py-4 flex items-center gap-1.5"><Loader2 className="w-3.5 h-3.5 animate-spin" /> Loading fields…</div>}
+                {fields && !shown.length && <div className="text-xs text-muted-foreground px-3 py-4">No field matches. Text, text list and option list fields on records are offered; read-only ones aren&apos;t.</div>}
+                {shown.map((f) => (
+                  <button key={f.id} onClick={() => { setField(f); setOptionId("") }} className="w-full text-left px-3 py-2 hover:bg-muted/60 flex items-center gap-2">
+                    <span className="min-w-0 flex-1"><span className="block text-sm truncate">{f.label}</span><span className="block text-[11px] text-muted-foreground truncate font-mono">{f.name}</span></span>
+                    <span className="text-[10px] text-muted-foreground shrink-0">{f.dataType}</span>
+                  </button>
+                ))}
+              </div>
+              {loadError && <p className="text-xs text-destructive">{loadError}</p>}
+            </>
+          )}
+          {field && field.dataType === "OptionList" && (
+            <select className="h-9 rounded-md border border-border bg-background px-2 text-sm" value={optionId} onChange={(e) => setOptionId(e.target.value)} disabled={busy}>
+              <option value="">Choose the option to tag with…</option>
+              {field.options.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
+            </select>
+          )}
+          {field && field.dataType !== "OptionList" && <Input placeholder="Tag value" value={value} onChange={(e) => setValue(e.target.value)} disabled={busy} />}
+          {field?.localized && (
+            <label className="flex items-center gap-2 text-xs">Language
+              <select className="h-7 rounded-md border border-border bg-background px-2 text-xs" value={languageId} onChange={(e) => setLanguageId(e.target.value)} disabled={busy}>
+                {(languages ?? []).map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+              </select>
+            </label>
+          )}
+          {note && <p className="text-[11px] text-muted-foreground">{note}</p>}
+        </div>
+      ) : (
+        <div className="flex flex-col gap-2 max-w-xl">
+          {classPick ? (
+            <div className="flex items-center gap-2 rounded-md border border-border px-3 py-2">
+              <Tag className="w-4 h-4 text-muted-foreground shrink-0" />
+              <div className="min-w-0 flex-1 text-sm font-medium truncate">{classPick.label}</div>
+              <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setClassPick(null)} disabled={busy}>Change</Button>
+            </div>
+          ) : (
+            <>
+              <div className="relative">
+                <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+                <Input className="pl-8" placeholder={classes.nodes ? `Search ${classes.nodes.length.toLocaleString()} classifications…` : "Loading classifications…"} value={classQuery} onChange={(e) => setClassQuery(e.target.value)} disabled={busy || !classes.nodes} />
+              </div>
+              {classShown.length > 0 && (
+                <div className="max-h-64 overflow-y-auto divide-y divide-border rounded-md border border-border">
+                  {classShown.map((c) => (
+                    <button key={c.id} onClick={() => setClassPick({ id: c.id, label: c.label })} className="w-full text-left px-3 py-2 hover:bg-muted/60">
+                      <span className="block text-sm truncate">{c.label}</span>{c.path && <span className="block text-[11px] text-muted-foreground truncate">{c.path}</span>}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {classes.error && <p className="text-xs text-destructive">{classes.error}</p>}
+            </>
+          )}
+          <p className="text-[11px] text-muted-foreground">The classification is added to each record; its other classifications stay.</p>
+        </div>
+      )}
+
+      <div>
+        <Button onClick={openConfirm} disabled={!ready}><Tag className="w-4 h-4" /> Tag{total != null ? ` ${total.toLocaleString()}` : ""} records</Button>
+      </div>
+
+      <Dialog open={confirm} onOpenChange={setConfirm}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Tag {total != null ? plural(total, "record") : "the records"} with {spec ? describeTag(spec) : ""}?</DialogTitle>
+            <DialogDescription asChild>
+              <div className="space-y-2 text-sm">
+                <p>On <span className="font-mono">{environment}</span>, one update per record; records that already have the tag are skipped. Afterwards this card shows the DAM search that finds them, and can remove the tag again.</p>
+                <p className="text-amber-700 dark:text-amber-400">Each update saves the record: its modified date changes, the audit trail gets an entry, and any rules that run when a record is saved will run for every one of these records.</p>
+                {sample === "loading" && <p className="text-xs text-muted-foreground flex items-center gap-1.5"><Loader2 className="w-3.5 h-3.5 animate-spin" /> Checking a few of the records…</p>}
+                {sample && sample !== "loading" && sample.other > 0 && (
+                  <p className="text-destructive">{sample.other} of the {sample.checked} records checked already have another value in this field{sample.example ? <> (e.g. &ldquo;{sample.example.slice(0, 80)}&rdquo;)</> : null}. It will be replaced, and removing the tag later won&apos;t bring it back. Consider a field set aside for tags.</p>
+                )}
+                {sample && sample !== "loading" && sample.other === 0 && sample.checked > 0 && <p className="text-xs text-muted-foreground">Checked {sample.checked} of the records: none has another value in this field{sample.same ? ` (${sample.same} already have the tag)` : ""}.</p>}
+              </div>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setConfirm(false)}>Cancel</Button>
+            <Button onClick={go} disabled={sample === "loading"}><Tag className="w-4 h-4" /> Yes, tag them</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  )
+}
