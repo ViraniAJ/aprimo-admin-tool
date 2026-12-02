@@ -16,7 +16,8 @@ import type { TagSpec, TagMode } from "@/lib/record-tags"
 export const JOB_SIZE = 500
 
 export type MaintenanceOp =
-  | { action: "CreatePresetCrops" }
+  /** `presets`: the chosen crop presets' definitions, as the DAM sends them (see presets.ts › cropDefinition). */
+  | { action: "CreatePresetCrops"; presets: Array<Record<string, unknown>>; presetsAsText?: boolean }
   | { action: "CreateRenditions"; presets: string[] }
   | { action: "CreatePublicLinks" | "DeletePublicLinks"; presetType: PublicLinkPresetType; presetName?: string }
 
@@ -31,14 +32,15 @@ const DONE = new Set(["Success", "Failed", "PartiallyFailed", "Cancelled"])
 export const jobDone = (j: SubmittedJob) => DONE.has(j.status)
 
 export function describeOp(op: MaintenanceOp): string {
-  if (op.action === "CreatePresetCrops") return "Create preset crops"
+  if (op.action === "CreatePresetCrops") return `Create preset crops: ${op.presets.map((p) => String(p.Name)).join(", ")}`
   if (op.action === "CreateRenditions") return `Create renditions: ${op.presets.join(", ")}`
   const what = op.presetType === "All" ? "all presets" : op.presetName ? `${op.presetType.toLowerCase()} preset ${op.presetName}` : op.presetType === "OriginalFile" ? "the original file" : op.presetType
   return `${op.action === "CreatePublicLinks" ? "Create" : "Delete"} public links (${what})`
 }
 
 export function opActions(op: MaintenanceOp): JobAction[] {
-  if (op.action === "CreatePresetCrops") return [{ action: "CreatePresetCrops" }]
+  // The DAM's job carries the definitions as a JSON list; presetsAsText sends that list as a string instead.
+  if (op.action === "CreatePresetCrops") return [{ action: "CreatePresetCrops", parameters: { presets: op.presetsAsText ? JSON.stringify(op.presets) : op.presets } }]
   if (op.action === "CreateRenditions") return [{ action: "CreateRenditions", parameters: { presets: op.presets } }]
   const preset: Record<string, string> = { presetType: op.presetType }
   if (op.presetName) preset.presetName = op.presetName

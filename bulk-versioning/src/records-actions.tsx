@@ -19,7 +19,7 @@ import { useClassificationSource } from "@/components/classification-source"
 import { StepMarker, stepCardClass, type StepState } from "@/rendition-cleanup"
 import { CollectionPicker } from "@/components/collection-picker"
 import { RefreshButton, countNew } from "@/components/refresh-button"
-import { type PresetList, loadRenditionPresets, loadCropPresets } from "@/lib/presets"
+import { type PresetList, loadRenditionPresets, loadCropPresets, cropDefinition } from "@/lib/presets"
 import { type MaintenanceOp, type SubmittedJob, type PublicLinkPresetType, JOB_SIZE, createBulkJob, readJob, jobFailures, jobDone, refused, tagActions, opActions, describeOp } from "@/lib/maintenance-jobs"
 
 // Additional Files › Find records, the last step: what to do with the records found.
@@ -303,6 +303,12 @@ export function RecordsActions(props: {
             } catch (e) {
               // Aprimo won't take a bulk tag job (no right to create maintenance jobs, an action it doesn't know):
               // tag one record at a time instead, from the same place in the list.
+              // Crop presets: Aprimo's spec doesn't show their shape; if the list form is refused, try it as text once.
+              if (bj.kind === "maintenance" && bj.op.action === "CreatePresetCrops" && !bj.op.presetsAsText && refused(e) && !bj.jobs?.length) {
+                await save({ ...bj, op: { ...bj.op, presetsAsText: true } })
+                reader = new IdFileReader(fileSource(blob), cur.read)
+                continue
+              }
               if (bj.kind === "tag" && refused(e) && !bj.jobs?.length) {
                 await save({ ...bj, method: "records", fallback: e instanceof Error ? e.message : String(e) })
                 reader = new IdFileReader(fileSource(blob), cur.read)
@@ -689,7 +695,7 @@ function CollectionForm({ client, environment, total, hasInput, busy, onStart, c
 }
 
 const MAINT_ACTIONS: Array<{ action: MaintenanceOp["action"]; label: string; note: string }> = [
-  { action: "CreatePresetCrops", label: "Create preset crops", note: "Creates the crops set up as presets in the tenant for each record's master file (as the DAM's own Create preset crops)." },
+  { action: "CreatePresetCrops", label: "Create preset crops", note: "Creates the ticked crop presets on each record's master file, as the DAM's Create crops with presets does. Presets come from the .downloadOrderPresets setting (cropImage)." },
   { action: "CreateRenditions", label: "Create renditions", note: "Creates the named renditions, as defined in the .renditionPreset setting (names are case-sensitive)." },
   { action: "CreatePublicLinks", label: "Create public links", note: "Publishes public (CDN) links for the chosen preset on each record." },
   { action: "DeletePublicLinks", label: "Delete public links", note: "Removes the records' public links for the chosen preset. Anything already using those URLs stops working." },
@@ -707,7 +713,8 @@ function MaintenanceForm({ client, api, environment, total, hasInput, busy, onSt
   const [renditionList, setRenditionList] = useState<PresetList | null>(null)
   const [cropList, setCropList] = useState<PresetList | null>(null)
   const wantRenditions = action === "CreateRenditions" || ((action === "CreatePublicLinks" || action === "DeletePublicLinks") && presetType === "Rendition")
-  const wantCrops = (action === "CreatePublicLinks" || action === "DeletePublicLinks") && presetType === "Crop"
+  const wantCrops = action === "CreatePresetCrops" || ((action === "CreatePublicLinks" || action === "DeletePublicLinks") && presetType === "Crop")
+  const [pickedCrops, setPickedCrops] = useState<Set<string>>(new Set())
   useEffect(() => { if (wantRenditions && !renditionList && client) loadRenditionPresets(api).then(setRenditionList) }, [wantRenditions, renditionList, client, api])
   useEffect(() => { if (wantCrops && !cropList && client) loadCropPresets(api).then(setCropList) }, [wantCrops, cropList, client, api])
   useEffect(() => { setPresetName("") }, [presetType])
@@ -716,7 +723,7 @@ function MaintenanceForm({ client, api, environment, total, hasInput, busy, onSt
   const names = Array.from(new Set([...picked, ...typed]))
   const needsName = presetType === "Crop" || presetType === "Rendition"
   const op: MaintenanceOp | null =
-    action === "CreatePresetCrops" ? { action }
+    action === "CreatePresetCrops" ? ((cropList?.presets ?? []).filter((p) => pickedCrops.has(p.name)).length ? { action, presets: (cropList?.presets ?? []).filter((p) => pickedCrops.has(p.name)).map(cropDefinition) } : null)
       : action === "CreateRenditions" ? (names.length ? { action, presets: names } : null)
         : needsName && !presetName.trim() ? null
           : { action, presetType, ...(needsName ? { presetName: presetName.trim() } : {}) }
@@ -742,6 +749,19 @@ function MaintenanceForm({ client, api, environment, total, hasInput, busy, onSt
         ))}
       </div>
       <div className="flex flex-col gap-2 max-w-xl">
+        {action === "CreatePresetCrops" && (
+          <PresetPicker
+            list={cropList}
+            what="crop presets"
+            onRefresh={async () => { const l = await loadCropPresets(api); setCropList(l); return countNew((cropList?.presets ?? []).map((p) => ({ id: p.name })), l.presets.map((p) => ({ id: p.name }))) }}
+            disabled={busy}
+            multi
+            picked={pickedCrops}
+            onPick={(name) => setPickedCrops((prev) => { const next = new Set(prev); if (next.has(name)) next.delete(name); else next.add(name); return next })}
+          >
+            {cropList && !cropList.presets.length ? <p className="text-xs text-destructive">Without the tenant&apos;s crop presets this action can&apos;t run: Aprimo needs at least one preset&apos;s definition. Ask an admin for the role on .downloadOrderPresets.</p> : null}
+          </PresetPicker>
+        )}
         {action === "CreateRenditions" && (
           <PresetPicker
             list={renditionList}
