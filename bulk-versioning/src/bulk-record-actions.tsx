@@ -325,8 +325,10 @@ export function BulkRecordActionsPage() {
                     {checked.sample.map((r) => (
                       <a key={r.id} href={`https://${env}.dam.aprimo.com/dam/contentitems/${r.id}`} target="_blank" rel="noopener noreferrer" className="flex items-center gap-2 px-3 py-1.5 hover:bg-muted/60 group" title="Open the record in the DAM">
                         <span className="min-w-0 flex-1">
-                          <span className="block text-sm font-medium truncate group-hover:underline underline-offset-2">{r.title || r.fileName || <span className="text-muted-foreground font-normal">(no title)</span>}</span>
-                          <span className="block text-[11px] text-muted-foreground truncate">{r.title && r.fileName ? r.fileName : !r.fileName ? "no master file" : ""}</span>
+                          <span className="block text-xs truncate group-hover:underline underline-offset-2">{r.title || r.fileName || <span className="text-muted-foreground">(no title)</span>}</span>
+                          {/* The file name only when it says more than the title (titles are often the file name). */}
+                          {r.title && r.fileName && !r.fileName.toLowerCase().startsWith(r.title.toLowerCase().replace(/[._\s]+$/, "")) && <span className="block text-[11px] text-muted-foreground truncate">{r.fileName}</span>}
+                          {!r.fileName && <span className="block text-[11px] text-muted-foreground">no master file</span>}
                         </span>
                         <span className="font-mono text-[11px] text-muted-foreground shrink-0">{r.id}</span>
                         <ExternalLink className="w-3 h-3 text-muted-foreground shrink-0" />
