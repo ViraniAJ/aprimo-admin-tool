@@ -60,7 +60,7 @@ export function BulkRecordActionsPage() {
   /** A CSV too big to read whole: step 2 reads it a piece at a time. */
   const [bigFile, setBigFile] = useState<{ file: File; ids: number; invalid: number } | null>(null)
   /** A list checked against Aprimo: a few found records to show, and the ids not found. */
-  const [checked, setChecked] = useState<{ sample: Array<{ id: string; title: string }>; missing: string[]; skipped?: boolean } | null>(null)
+  const [checked, setChecked] = useState<{ sample: Array<{ id: string; title: string; fileName: string }>; missing: string[]; skipped?: boolean } | null>(null)
   const [finding, setFinding] = useState<{ phase: string; done: number; total: number | null } | null>(null)
   const [error, setError] = useState<string | null>(null)
   const stopRef = useRef(false)
@@ -142,7 +142,7 @@ export function BulkRecordActionsPage() {
       if (stopped) { setError("Stopped before every id was checked."); return }
       const ok = ids.filter((id) => found.has(id))
       const missing = ids.filter((id) => !found.has(id))
-      setChecked({ sample: ok.slice(0, 10).map((id) => ({ id, title: found.get(id)!.title })), missing })
+      setChecked({ sample: ok.slice(0, 10).map((id) => ({ id, ...found.get(id)! })), missing })
       if (!ok.length) { setError(`None of the ${ids.length.toLocaleString()} ids is a record you can see in ${env}.`); return }
       setList({ ids: ok, label: `${label}, checked in ${env}`, note: [missing.length ? `${missing.length.toLocaleString()} not found, left out` : "", ...notes].filter(Boolean).join(" · ") || undefined })
     } finally {
@@ -323,8 +323,11 @@ export function BulkRecordActionsPage() {
                 {checked.sample.length > 0 && (
                   <div className="rounded-md border border-border divide-y divide-border">
                     {checked.sample.map((r) => (
-                      <a key={r.id} href={`https://${env}.dam.aprimo.com/dam/contentitems/${r.id}`} target="_blank" rel="noopener noreferrer" className="flex items-center gap-2 px-3 py-1.5 hover:bg-muted/60" title="Open the record in the DAM">
-                        <span className="min-w-0 flex-1 truncate">{r.title || <span className="text-muted-foreground">(no title)</span>}</span>
+                      <a key={r.id} href={`https://${env}.dam.aprimo.com/dam/contentitems/${r.id}`} target="_blank" rel="noopener noreferrer" className="flex items-center gap-2 px-3 py-1.5 hover:bg-muted/60 group" title="Open the record in the DAM">
+                        <span className="min-w-0 flex-1">
+                          <span className="block text-sm font-medium truncate group-hover:underline underline-offset-2">{r.title || r.fileName || <span className="text-muted-foreground font-normal">(no title)</span>}</span>
+                          <span className="block text-[11px] text-muted-foreground truncate">{r.title && r.fileName ? r.fileName : !r.fileName ? "no master file" : ""}</span>
+                        </span>
                         <span className="font-mono text-[11px] text-muted-foreground shrink-0">{r.id}</span>
                         <ExternalLink className="w-3 h-3 text-muted-foreground shrink-0" />
                       </a>
