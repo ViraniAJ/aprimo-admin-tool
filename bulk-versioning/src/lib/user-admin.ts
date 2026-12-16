@@ -8,10 +8,16 @@ import type { createClient } from "aprimo-js"
 // - Write, one user per request (PM has no bulk update): PUT /api/users/{id} with only { activeFlag } (a partial
 //   update), and POST /api/users/{id}/resetpin. Both need the Security Administration right in Aprimo.
 // Passwords can't be set through the API; a PIN reset (the user sets a new credential) is as far as it goes.
+// More changes (PUT /api/users/{id}, one field each): passwordExpires, preferredLandingPage, groups (group ids) and
+// rights ({functionID, domainID}). Aprimo's docs don't say whether a groups / rights array replaces or merges, so
+// the full wanted list is sent (read fresh just before) and read back to check it; function names come from
+// GET /api/domain-rights, while group names, landing page ids and domain ids can only be taken from what exists.
 
 type AprimoClient = ReturnType<typeof createClient>
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any
+
+export interface UserRight { functionId: number; domainId: number }
 
 export interface AdminUser {
   id: number
@@ -33,7 +39,13 @@ export interface AdminUser {
   groups: number[]
   /** The linked DAM user, when there is one. */
   damUserId: string | null
+  /** Landing page id after login, when set. */
+  landingPage: number | null
+  /** Directly granted rights; null when the user list didn't carry them (they're read fresh before a change). */
+  rights: UserRight[] | null
 }
+
+const toRight = (r: Any): UserRight => ({ functionId: Number(r.functionID ?? r.functionId), domainId: Number(r.domainID ?? r.domainId) })
 
 export type UserKind = "application" | "portal" | "review" | "adhoc"
 export const KIND_LABEL: Record<UserKind, string> = { application: "Application", portal: "Portal", review: "Review", adhoc: "Ad hoc" }
@@ -64,6 +76,8 @@ function toUser(u: Any): AdminUser {
     adHocUser: flag(u.adHocUser),
     groups: Array.isArray(u.groups) ? u.groups.map(Number) : [],
     damUserId: u.adamUserId ? String(u.adamUserId) : null,
+    landingPage: u.preferredLandingPage != null ? Number(u.preferredLandingPage) : null,
+    rights: Array.isArray(u.rights) ? u.rights.map(toRight) : null,
   }
 }
 
@@ -123,31 +137,123 @@ export async function myUserId(client: AprimoClient): Promise<number | null> {
   }
 }
 
-export type UserAction = "deactivate" | "reactivate" | "resetpin"
-export const ACTION_LABEL: Record<UserAction, string> = { deactivate: "Deactivate", reactivate: "Reactivate", resetpin: "Reset PIN" }
+export type UserChange =
+  | { kind: "active"; active: boolean }
+  | { kind: "resetpin" }
+  | { kind: "passwordExpires"; on: boolean }
+  | { kind: "landingPage"; page: number }
+  | { kind: "groups"; add: number[]; remove: number[] }
+  /** Remove entries match the function and, when domainId isn't null, that domain. */
+  | { kind: "rights"; add: UserRight[]; remove: Array<{ functionId: number; domainId: number | null }> }
+
+export interface Names { groups: Map<number, string>; functions: Map<number, string> }
+const list = (xs: string[]) => (xs.length > 3 ? `${xs.slice(0, 3).join(", ")} and ${xs.length - 3} more` : xs.join(", "))
+
+export function describeChange(c: UserChange, n?: Names): string {
+  const g = (id: number) => n?.groups.get(id) ?? `group ${id}`
+  const f = (id: number) => n?.functions.get(id) ?? `right ${id}`
+  switch (c.kind) {
+    case "active": return c.active ? "Reactivate" : "Deactivate"
+    case "resetpin": return "Reset PIN"
+    case "passwordExpires": return c.on ? "Make passwords expire" : "Make passwords not expire"
+    case "landingPage": return `Set the landing page to ${c.page}`
+    case "groups": return [c.add.length ? `Add to ${list(c.add.map(g))}` : "", c.remove.length ? `Remove from ${list(c.remove.map(g))}` : ""].filter(Boolean).join(" · ")
+    case "rights": return [c.add.length ? `Grant ${list(c.add.map((r) => `${f(r.functionId)} (domain ${r.domainId})`))}` : "", c.remove.length ? `Revoke ${list(c.remove.map((r) => `${f(r.functionId)}${r.domainId == null ? "" : ` (domain ${r.domainId})`}`))}` : ""].filter(Boolean).join(" · ")
+  }
+}
+
+/** The change that puts things back, for the users it changed; null when there's no way to undo it. */
+export function inverse(c: UserChange): UserChange | null {
+  switch (c.kind) {
+    case "active": return { kind: "active", active: !c.active }
+    case "passwordExpires": return { kind: "passwordExpires", on: !c.on }
+    case "groups": return { kind: "groups", add: c.remove, remove: c.add }
+    case "rights": return { kind: "rights", add: c.remove.filter((r) => r.domainId != null).map((r) => ({ functionId: r.functionId, domainId: r.domainId! })), remove: c.add }
+    default: return null
+  }
+}
 
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
-/** Runs one action on one user, retrying rate limits and server errors. Null when it worked. */
-export async function runUserAction(client: AprimoClient, user: AdminUser, action: UserAction): Promise<string | null> {
+/** Runs one request, retrying rate limits and server errors. Returns the response data, or the error text. */
+async function request(fn: () => Promise<Any>): Promise<{ data: Any } | { error: string }> {
   let last = ""
   for (let attempt = 0; attempt < 6; attempt++) {
     let r: Any
     try {
-      r = action === "resetpin"
-        ? await client.productivity.users.resetPin(user.id)
-        : await client.productivity.users.update(user.id, { activeFlag: action === "deactivate" ? 0 : 1 } as never)
+      r = await fn()
     } catch (e) {
       last = e instanceof Error ? e.message : String(e)
       await pause(Math.min(20_000, 1000 * 2 ** attempt))
       continue
     }
-    if (r.ok) return null
+    if (r.ok) return { data: r.data }
     last = r.status === 403 ? "Not allowed: this needs the Security Administration right in Aprimo" : errorOf(r, "Refused")
     if (r.status === 429 || r.status >= 500 || !r.status) { await pause(Math.min(20_000, 1000 * 2 ** attempt)); continue }
-    return last
+    return { error: last }
   }
-  return last || "Failed"
+  return { error: last || "Failed" }
+}
+
+const sameSet = (a: Array<number | string>, b: Array<number | string>) => a.length === b.length && a.every((x) => b.includes(x))
+const rightKey = (r: UserRight) => `${r.functionId}/${r.domainId}`
+
+export interface Outcome { error?: string; unchanged?: boolean }
+
+/** Applies one change to one user. Groups and rights are read fresh first, merged, written whole and read back. */
+export async function runUserChange(client: AprimoClient, user: AdminUser, c: UserChange): Promise<Outcome> {
+  const put = (body: Record<string, unknown>) => request(() => client.productivity.users.update(user.id, body as never))
+  const fresh = () => request(() => client.productivity.users.getById(user.id))
+  const done = (x: { data: Any } | { error: string }): Outcome => ("error" in x ? { error: x.error } : {})
+  switch (c.kind) {
+    case "active": return done(await put({ activeFlag: c.active ? 1 : 0 }))
+    case "passwordExpires": return done(await put({ passwordExpires: c.on ? 1 : 0 }))
+    case "landingPage": return done(await put({ preferredLandingPage: c.page }))
+    case "resetpin": return done(await request(() => client.productivity.users.resetPin(user.id)))
+    case "groups": {
+      const now = await fresh()
+      if ("error" in now) return { error: `Couldn't read the user first: ${now.error}` }
+      const cur: number[] = Array.isArray(now.data?.groups) ? now.data.groups.map(Number) : []
+      const next = Array.from(new Set([...cur, ...c.add])).filter((g) => !c.remove.includes(g))
+      if (sameSet(cur, next)) return { unchanged: true }
+      const w = await put({ groups: next })
+      if ("error" in w) return { error: w.error }
+      const after = await fresh()
+      const got: number[] = "error" in after ? [] : Array.isArray(after.data?.groups) ? after.data.groups.map(Number) : []
+      return sameSet(got, next) ? {} : { error: `Aprimo accepted the update, but the groups afterwards are [${got.join(", ")}], not [${next.join(", ")}]` }
+    }
+    case "rights": {
+      const now = await fresh()
+      if ("error" in now) return { error: `Couldn't read the user first: ${now.error}` }
+      const cur: UserRight[] = Array.isArray(now.data?.rights) ? now.data.rights.map(toRight) : []
+      const gone = (r: UserRight) => c.remove.some((x) => x.functionId === r.functionId && (x.domainId == null || x.domainId === r.domainId))
+      const merged = new Map<string, UserRight>()
+      for (const r of [...cur, ...c.add]) if (!gone(r) || c.add.some((a) => rightKey(a) === rightKey(r))) merged.set(rightKey(r), r)
+      const next = Array.from(merged.values())
+      if (sameSet(cur.map(rightKey), next.map(rightKey))) return { unchanged: true }
+      const w = await put({ rights: next.map((r) => ({ functionID: r.functionId, domainID: r.domainId })) })
+      if ("error" in w) return { error: w.error }
+      const after = await fresh()
+      const got: string[] = "error" in after ? [] : (Array.isArray(after.data?.rights) ? after.data.rights.map(toRight) : []).map(rightKey)
+      return sameSet(got, next.map(rightKey)) ? {} : { error: `Aprimo accepted the update, but the rights afterwards don't match what was sent (${got.length} now, ${next.length} expected)` }
+    }
+  }
+}
+
+/** Function id → name, from GET /api/domain-rights (empty when it can't be read). */
+export async function loadRightFunctions(client: AprimoClient): Promise<Map<number, string>> {
+  const out = new Map<number, string>()
+  try {
+    for (let offset = 0; offset < 5_000; offset += PAGE) {
+      const r = await client.productivity.domainRights.get({ limit: PAGE, offset } as never)
+      if (!r.ok) break
+      const emb = (r.data as Any)?._embedded
+      const page: Any[] = (emb && Object.values(emb).find(Array.isArray)) as Any[] ?? (r.data as Any)?.items ?? (Array.isArray(r.data) ? (r.data as Any[]) : [])
+      for (const d of page) out.set(Number(d.functionID ?? d.functionId), String(d.name ?? d.functionID))
+      if (page.length < PAGE) break
+    }
+  } catch { /* names are a nicety */ }
+  return out
 }
 
 /** Days since a date, or null for never. */
@@ -159,10 +265,10 @@ const csvCell = (v: unknown) => {
 }
 
 export function usersCsv(users: AdminUser[], groupNames: Map<number, string>, meta: string, results?: Map<number, string>): string {
-  const header = ["user_id", "login_id", "email", "first_name", "last_name", "company", "active", "last_login", "days_since_login", "pin_reset", "password_expires", "password_set", "kinds", "groups", "dam_user_id", ...(results ? ["result"] : [])]
+  const header = ["user_id", "login_id", "email", "first_name", "last_name", "company", "active", "last_login", "days_since_login", "pin_reset", "password_expires", "password_set", "landing_page", "kinds", "groups", "dam_user_id", ...(results ? ["result"] : [])]
   const rows = users.map((u) => [
     u.id, u.loginId, u.email, u.firstName, u.lastName, u.company, u.active ? "yes" : "no", u.lastLogin ?? "never", daysSince(u.lastLogin) ?? "",
-    u.pinReset ? "yes" : "no", u.passwordExpires ? "yes" : "no", u.passwordSetDate ?? "", kindsOf(u).map((k) => KIND_LABEL[k]).join(" | "),
+    u.pinReset ? "yes" : "no", u.passwordExpires ? "yes" : "no", u.passwordSetDate ?? "", u.landingPage ?? "", kindsOf(u).map((k) => KIND_LABEL[k]).join(" | "),
     u.groups.map((g) => groupNames.get(g) ?? g).join(" | "), u.damUserId ?? "", ...(results ? [results.get(u.id) ?? ""] : []),
   ])
   return [`# User Admin · ${meta} · ${new Date().toISOString()}`, header.join(","), ...rows.map((r) => r.map(csvCell).join(","))].join("\r\n") + "\r\n"

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react"
-import { Loader2, RefreshCw, Download, UserX, UserCheck, KeyRound, Square, Search, AlertCircle, CheckCircle2, ChevronDown, ChevronUp, RotateCcw } from "lucide-react"
+import { Loader2, RefreshCw, Download, UserX, UserCheck, KeyRound, Square, Search, AlertCircle, CheckCircle2, ChevronDown, ChevronUp, RotateCcw, Home, Users, ShieldCheck, Clock } from "lucide-react"
 import { toast } from "sonner"
 import { useAprimo } from "@/aprimo"
 import { Button } from "@/components/ui/button"
@@ -11,14 +11,17 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { downloadText } from "@/lib/rendition-cleanup"
 import { StepMarker, stepCardClass, type StepState } from "@/rendition-cleanup"
-import { type AdminUser, type UserKind, type UserAction, KIND_LABEL, ACTION_LABEL, kindsOf, loadUsers, loadGroups, myUserId, runUserAction, daysSince, usersCsv } from "@/lib/user-admin"
+import { type AdminUser, type UserKind, type UserChange, KIND_LABEL, kindsOf, loadUsers, loadGroups, loadRightFunctions, myUserId, runUserChange, describeChange, inverse, daysSince, usersCsv } from "@/lib/user-admin"
+import { UserEditor, type EditorKind } from "@/user-admin-editor"
 
 // User Admin: Aprimo users as Marketing Operations keeps them (lib/user-admin.ts).
 //  1. Users: every user, read once, filtered here: active or not, last login older than N days (or never), kind
 //     (application, portal, review, ad hoc), group, text. Export the filtered users to CSV. Nothing is changed.
-//  2. Act on the ticked users: deactivate, reactivate, or reset the PIN (the user sets a new credential). One
-//     request per user, two at a time, each result logged; your own account is never included; the extension's
-//     Read-only mode blocks it. A finished deactivation can be undone with one click.
+//  2. Act on the ticked users: deactivate / reactivate, reset the PIN, make passwords expire (or not), set the
+//     landing page, add or remove groups, grant or revoke rights. One request per user, two at a time, each result
+//     logged; groups and rights are checked by reading the user back, and their first user goes alone as a probe so
+//     a refusal stops the run early. Your own account is never included; the extension's Read-only mode blocks it.
+//     A finished status, password-expiry, group or rights change can be undone with one click.
 
 type Status = "active" | "inactive" | "all"
 type LoginFilter = "any" | "older" | "never"
@@ -30,7 +33,7 @@ const fullName = (u: AdminUser) => [u.firstName, u.lastName].filter(Boolean).joi
 const readOnly = () => !!(window as unknown as { armBridge?: { readOnly?: () => boolean } }).armBridge?.readOnly?.()
 const fmtDate = (iso: string | null) => (iso ? new Date(iso).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : "")
 
-interface Run { action: UserAction; users: AdminUser[]; done: number; failed: Map<number, string>; ok: Set<number>; running: boolean; stopped?: boolean }
+interface Run { change: UserChange; label: string; users: AdminUser[]; done: number; failed: Map<number, string>; ok: Set<number>; unchanged: Set<number>; running: boolean; stopped?: boolean; aborted?: string }
 
 export function UserAdminPage() {
   const { client, isConnected, connection } = useAprimo()
@@ -39,6 +42,8 @@ export function UserAdminPage() {
   const [users, setUsers] = useState<AdminUser[] | null>(null)
   const [groupNames, setGroupNames] = useState<Map<number, string>>(new Map())
   const [me, setMe] = useState<number | null>(null)
+  const [functions, setFunctions] = useState<Map<number, string>>(new Map())
+  const [editor, setEditor] = useState<EditorKind | null>(null)
   const [loading, setLoading] = useState<{ n: number; total: number | null } | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const stopLoad = useRef(false)
@@ -52,7 +57,7 @@ export function UserAdminPage() {
   const [showAll, setShowAll] = useState(false)
   const [selected, setSelected] = useState<Set<number>>(new Set())
 
-  const [confirm, setConfirm] = useState<UserAction | null>(null)
+  const [confirm, setConfirm] = useState<UserChange | null>(null)
   const [run, setRun] = useState<Run | null>(null)
   const stopRun = useRef(false)
 
@@ -62,13 +67,15 @@ export function UserAdminPage() {
     setLoading({ n: 0, total: null })
     stopLoad.current = false
     try {
-      const [res, groups, mine] = await Promise.all([
+      const [res, groups, mine, fns] = await Promise.all([
         loadUsers(client, (n, total) => setLoading({ n, total }), () => stopLoad.current),
         loadGroups(client),
         myUserId(client),
+        loadRightFunctions(client),
       ])
       setUsers(res.users)
       setGroupNames(groups)
+      setFunctions(fns)
       setMe(mine)
       setSelected(new Set())
       if (res.stopped) toast.info(`Stopped after ${res.users.length.toLocaleString()} users`)
@@ -123,31 +130,72 @@ export function UserAdminPage() {
     downloadText(usersCsv(list, groupNames, `${env} · ${what}`, results), `users-${env}-${stamp}.csv`)
   }
 
-  async function start(action: UserAction, list: AdminUser[]) {
+  const names = { groups: groupNames, functions }
+
+  /** Whether a change would do anything to this user, judged from the list (groups and rights are re-checked fresh). */
+  function needsChange(u: AdminUser, c: UserChange): boolean {
+    switch (c.kind) {
+      case "active": return u.active !== c.active
+      case "passwordExpires": return u.passwordExpires !== c.on
+      case "landingPage": return u.landingPage !== c.page
+      default: return true
+    }
+  }
+
+  async function start(change: UserChange, list: AdminUser[]) {
     setConfirm(null)
     if (!client || !list.length) return
     if (readOnly()) { toast.error("Read-only mode is on (Settings): turn it off to change users."); return }
     stopRun.current = false
-    const state: Run = { action, users: list, done: 0, failed: new Map(), ok: new Set(), running: true }
-    setRun({ ...state })
-    let next = 0
-    async function worker() {
-      while (next < list.length && !stopRun.current) {
-        const u = list[next++]
-        const err = await runUserAction(client!, u, action)
-        if (err) state.failed.set(u.id, err)
-        else state.ok.add(u.id)
-        state.done++
-        setRun({ ...state, failed: new Map(state.failed), ok: new Set(state.ok) })
-      }
+    const label = describeChange(change, names)
+    const state: Run = { change, label, users: list, done: 0, failed: new Map(), ok: new Set(), unchanged: new Set(), running: true }
+    const publish = () => setRun({ ...state, failed: new Map(state.failed), ok: new Set(state.ok), unchanged: new Set(state.unchanged) })
+    publish()
+    async function one(u: AdminUser) {
+      const o = await runUserChange(client!, u, change)
+      if (o.error) state.failed.set(u.id, o.error)
+      else if (o.unchanged) state.unchanged.add(u.id)
+      else state.ok.add(u.id)
+      state.done++
+      publish()
+      return !o.error
     }
-    await Promise.all(Array.from({ length: Math.min(PARALLEL, list.length) }, worker))
-    const final = { ...state, running: false, stopped: stopRun.current, failed: new Map(state.failed), ok: new Set(state.ok) }
+    let next = 0
+    // Groups and rights: the first user goes alone, so a refusal or a write that doesn't stick stops the run at one user.
+    if (change.kind === "groups" || change.kind === "rights") {
+      const good = await one(list[next++])
+      if (!good) { state.aborted = `Stopped after the first user: ${state.failed.get(list[0].id)}`; next = list.length }
+    }
+    async function worker() {
+      while (next < list.length && !stopRun.current) await one(list[next++])
+    }
+    await Promise.all(Array.from({ length: Math.min(PARALLEL, Math.max(1, list.length - next)) }, worker))
+    const final = { ...state, running: false, stopped: stopRun.current, failed: new Map(state.failed), ok: new Set(state.ok), unchanged: new Set(state.unchanged) }
     setRun(final)
     // Show the new state without reading everyone again.
-    setUsers((prev) => prev?.map((u) => (!final.ok.has(u.id) ? u : action === "resetpin" ? { ...u, pinReset: true } : { ...u, active: action === "reactivate" })) ?? prev)
-    toast[final.failed.size ? "warning" : "success"](`${ACTION_LABEL[action]}: ${final.ok.size.toLocaleString()} done${final.failed.size ? `, ${final.failed.size.toLocaleString()} failed` : ""}${final.stopped ? " (stopped)" : ""}`)
+    setUsers((prev) => prev?.map((u) => {
+      if (!final.ok.has(u.id)) return u
+      switch (change.kind) {
+        case "active": return { ...u, active: change.active }
+        case "resetpin": return { ...u, pinReset: true }
+        case "passwordExpires": return { ...u, passwordExpires: change.on }
+        case "landingPage": return { ...u, landingPage: change.page }
+        case "groups": return { ...u, groups: Array.from(new Set([...u.groups, ...change.add])).filter((g) => !change.remove.includes(g)) }
+        default: return { ...u, rights: null }
+      }
+    }) ?? prev)
+    toast[final.failed.size ? "warning" : "success"](`${label}: ${final.ok.size.toLocaleString()} done${final.unchanged.size ? `, ${final.unchanged.size.toLocaleString()} already as wanted` : ""}${final.failed.size ? `, ${final.failed.size.toLocaleString()} failed` : ""}${final.stopped ? " (stopped)" : ""}`)
   }
+
+  const editorData = useMemo(() => {
+    const landing = new Map<number, number>()
+    const domains = new Map<number, number>()
+    for (const u of users ?? []) {
+      if (u.landingPage != null) landing.set(u.landingPage, (landing.get(u.landingPage) ?? 0) + 1)
+      for (const d of new Set((u.rights ?? []).map((r) => r.domainId))) domains.set(d, (domains.get(d) ?? 0) + 1)
+    }
+    return { groups: groupNames, functions, landing, domains }
+  }, [users, groupNames, functions])
 
   const step1: StepState = users ? "done" : "active"
   const step2: StepState = !selectedUsers.length && !run ? "locked" : run && !run.running ? "done" : "active"
@@ -278,19 +326,27 @@ export function UserAdminPage() {
           <CardContent className="flex flex-col gap-3">
             <p className="text-sm text-muted-foreground max-w-3xl">One request per user, a couple at a time; every result is logged. Your own account is never included. Passwords can&apos;t be set through Aprimo&apos;s API: a PIN reset makes the user set a new credential.</p>
             <div className="flex flex-wrap gap-2">
-              <Button variant="outline" onClick={() => setConfirm("deactivate")} disabled={busy || !selectedUsers.some((u) => u.active)}><UserX className="w-4 h-4" /> Deactivate {selectedUsers.filter((u) => u.active).length.toLocaleString()}</Button>
-              <Button variant="outline" onClick={() => setConfirm("reactivate")} disabled={busy || !selectedUsers.some((u) => !u.active)}><UserCheck className="w-4 h-4" /> Reactivate {selectedUsers.filter((u) => !u.active).length.toLocaleString()}</Button>
-              <Button variant="outline" onClick={() => setConfirm("resetpin")} disabled={busy || !selectedUsers.length}><KeyRound className="w-4 h-4" /> Reset PIN for {selectedUsers.length.toLocaleString()}</Button>
+              <Button variant="outline" onClick={() => setConfirm({ kind: "active", active: false })} disabled={busy || !selectedUsers.some((u) => u.active)}><UserX className="w-4 h-4" /> Deactivate {selectedUsers.filter((u) => u.active).length.toLocaleString()}</Button>
+              <Button variant="outline" onClick={() => setConfirm({ kind: "active", active: true })} disabled={busy || !selectedUsers.some((u) => !u.active)}><UserCheck className="w-4 h-4" /> Reactivate {selectedUsers.filter((u) => !u.active).length.toLocaleString()}</Button>
+              <Button variant="outline" onClick={() => setConfirm({ kind: "resetpin" })} disabled={busy || !selectedUsers.length}><KeyRound className="w-4 h-4" /> Reset PIN for {selectedUsers.length.toLocaleString()}</Button>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="outline" onClick={() => setConfirm({ kind: "passwordExpires", on: true })} disabled={busy || !selectedUsers.some((u) => !u.passwordExpires)}><Clock className="w-4 h-4" /> Passwords expire ({selectedUsers.filter((u) => !u.passwordExpires).length.toLocaleString()})</Button>
+              <Button variant="outline" onClick={() => setConfirm({ kind: "passwordExpires", on: false })} disabled={busy || !selectedUsers.some((u) => u.passwordExpires)}><Clock className="w-4 h-4" /> Passwords don&apos;t expire ({selectedUsers.filter((u) => u.passwordExpires).length.toLocaleString()})</Button>
+              <Button variant="outline" onClick={() => setEditor("landing")} disabled={busy || !selectedUsers.length}><Home className="w-4 h-4" /> Landing page…</Button>
+              <Button variant="outline" onClick={() => setEditor("groups")} disabled={busy || !selectedUsers.length}><Users className="w-4 h-4" /> Groups…</Button>
+              <Button variant="outline" onClick={() => setEditor("rights")} disabled={busy || !selectedUsers.length}><ShieldCheck className="w-4 h-4" /> Rights…</Button>
             </div>
 
             {run && (
               <div className={`flex flex-col gap-2 rounded-lg border px-4 py-3 text-xs max-w-3xl ${run.running ? "border-amber-500/50 bg-amber-500/10" : run.failed.size ? "border-amber-500/50 bg-amber-500/10" : "border-border"}`}>
                 <div className="font-medium flex items-center gap-1.5">
                   {run.running ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : run.failed.size ? <AlertCircle className="w-3.5 h-3.5 text-amber-600" /> : <CheckCircle2 className="w-3.5 h-3.5 text-green-600" />}
-                  {ACTION_LABEL[run.action]}: {run.running ? "working" : run.stopped ? "stopped" : "finished"} on <span className="font-mono">{env}</span>
+                  {run.label}: {run.running ? "working" : run.aborted ? "stopped" : run.stopped ? "stopped" : "finished"} on <span className="font-mono">{env}</span>
                 </div>
                 <Progress value={(run.done / Math.max(1, run.users.length)) * 100} className="h-1.5" />
-                <div className="tabular-nums"><strong>{run.ok.size.toLocaleString()}</strong> done of {run.users.length.toLocaleString()}{run.failed.size > 0 && <span className="text-destructive"> · {run.failed.size.toLocaleString()} failed</span>}</div>
+                <div className="tabular-nums"><strong>{run.ok.size.toLocaleString()}</strong> done of {run.users.length.toLocaleString()}{run.unchanged.size > 0 && <span className="text-muted-foreground"> · {run.unchanged.size.toLocaleString()} already as wanted</span>}{run.failed.size > 0 && <span className="text-destructive"> · {run.failed.size.toLocaleString()} failed</span>}</div>
+                {run.aborted && <p className="text-destructive">{run.aborted}. Nothing else was changed.</p>}
                 {run.failed.size > 0 && (
                   <details className="text-destructive">
                     <summary className="cursor-pointer">Failures</summary>
@@ -299,9 +355,9 @@ export function UserAdminPage() {
                 )}
                 <div className="flex flex-wrap items-center gap-2">
                   {run.running && <Button size="sm" variant="outline" onClick={() => { stopRun.current = true }}><Square className="w-4 h-4" /> Stop</Button>}
-                  {!run.running && <Button size="sm" variant="outline" onClick={() => exportCsv(run.users, `${ACTION_LABEL[run.action]} results`, new Map(run.users.map((u) => [u.id, run.ok.has(u.id) ? "done" : run.failed.get(u.id) ?? "not run"])))}><Download className="w-4 h-4" /> Export results</Button>}
-                  {!run.running && run.action === "deactivate" && run.ok.size > 0 && (
-                    <Button size="sm" variant="ghost" onClick={() => start("reactivate", run.users.filter((u) => run.ok.has(u.id)).map((u) => ({ ...u, active: false })))}><RotateCcw className="w-4 h-4" /> Reactivate these {run.ok.size.toLocaleString()} again</Button>
+                  {!run.running && <Button size="sm" variant="outline" onClick={() => exportCsv(run.users, `${run.label} results`, new Map(run.users.map((u) => [u.id, run.ok.has(u.id) ? "done" : run.unchanged.has(u.id) ? "already as wanted" : run.failed.get(u.id) ?? "not run"])))}><Download className="w-4 h-4" /> Export results</Button>}
+                  {!run.running && run.ok.size > 0 && inverse(run.change) && (
+                    <Button size="sm" variant="ghost" onClick={() => start(inverse(run.change)!, run.users.filter((u) => run.ok.has(u.id)))}><RotateCcw className="w-4 h-4" /> Undo for these {run.ok.size.toLocaleString()}</Button>
                   )}
                   {!run.running && <Button size="sm" variant="ghost" onClick={() => setRun(null)}>Clear</Button>}
                 </div>
@@ -310,30 +366,39 @@ export function UserAdminPage() {
           </CardContent>
         </Card>
 
+        <UserEditor kind={editor} data={editorData} userCount={selectedUsers.length} onClose={() => setEditor(null)} onSubmit={(c) => { setEditor(null); setConfirm(c) }} />
+
         <Dialog open={!!confirm} onOpenChange={(o) => !o && setConfirm(null)}>
           <DialogContent>
             {confirm && (() => {
-              const list = confirm === "deactivate" ? selectedUsers.filter((u) => u.active) : confirm === "reactivate" ? selectedUsers.filter((u) => !u.active) : selectedUsers
+              const list = selectedUsers.filter((u) => needsChange(u, confirm))
+              const label = describeChange(confirm, names)
+              const risky = confirm.kind === "rights" || confirm.kind === "groups" || confirm.kind === "resetpin" || (confirm.kind === "active" && !confirm.active)
               return (
                 <>
                   <DialogHeader>
-                    <DialogTitle>{ACTION_LABEL[confirm]} {list.length.toLocaleString()} user{list.length === 1 ? "" : "s"} on {env}?</DialogTitle>
+                    <DialogTitle>{label} for {list.length.toLocaleString()} user{list.length === 1 ? "" : "s"} on {env}?</DialogTitle>
                     <DialogDescription asChild>
                       <div className="space-y-2 text-sm">
                         <ul className="list-disc pl-5 text-xs">
                           {list.slice(0, 8).map((u) => <li key={u.id}>{fullName(u)} <span className="text-muted-foreground">({u.loginId}{u.lastLogin ? `, last login ${fmtDate(u.lastLogin)}` : ", never logged in"})</span></li>)}
                           {list.length > 8 && <li className="text-muted-foreground">…and {(list.length - 8).toLocaleString()} more</li>}
                         </ul>
-                        {confirm === "deactivate" && <p className="text-amber-700 dark:text-amber-400">Deactivated users can&apos;t sign in to Aprimo. Their content, assignments and history stay; you can reactivate them here afterwards.</p>}
-                        {confirm === "reactivate" && <p>Reactivated users can sign in again with their existing credentials.</p>}
-                        {confirm === "resetpin" && <p className="text-amber-700 dark:text-amber-400">This invalidates each user&apos;s current credential: they have to set a new one before they can sign in again. It can&apos;t be undone.</p>}
+                        {confirm.kind === "active" && !confirm.active && <p className="text-amber-700 dark:text-amber-400">Deactivated users can&apos;t sign in to Aprimo. Their content, assignments and history stay; you can reactivate them here afterwards.</p>}
+                        {confirm.kind === "active" && confirm.active && <p>Reactivated users can sign in again with their existing credentials.</p>}
+                        {confirm.kind === "resetpin" && <p className="text-amber-700 dark:text-amber-400">This invalidates each user&apos;s current credential: they have to set a new one before they can sign in again. It can&apos;t be undone.</p>}
+                        {confirm.kind === "passwordExpires" && <p>{confirm.on ? "Each user's password will expire on Aprimo's usual schedule." : "Each user's password will stop expiring."}</p>}
+                        {confirm.kind === "landingPage" && <p>Each user lands on page {confirm.page} after they sign in. The previous page isn&apos;t kept, so this can&apos;t be undone from here.</p>}
+                        {confirm.kind === "groups" && <p className="text-amber-700 dark:text-amber-400">Group membership decides what these users can see and do. Each user is read first, the group list is changed and written back, then read again to check it stuck; the first user goes alone and the run stops if that check fails.</p>}
+                        {confirm.kind === "rights" && <p className="text-amber-700 dark:text-amber-400">Rights decide what these users can do in Aprimo. Each user is read first, the change is made to their directly granted rights (rights from groups are untouched) and read back to check it; the first user goes alone and the run stops if that check fails.</p>}
                         {selected.has(me ?? -1) && <p className="text-xs text-muted-foreground">Your own account is left out.</p>}
+                        {!list.length && <p className="text-xs text-muted-foreground">Every ticked user is already as wanted.</p>}
                       </div>
                     </DialogDescription>
                   </DialogHeader>
                   <DialogFooter>
                     <Button variant="outline" onClick={() => setConfirm(null)}>Cancel</Button>
-                    <Button variant={confirm === "reactivate" ? "default" : "destructive"} onClick={() => start(confirm, list)}>Yes, {ACTION_LABEL[confirm].toLowerCase()} {list.length.toLocaleString()}</Button>
+                    <Button variant={risky ? "destructive" : "default"} disabled={!list.length} onClick={() => start(confirm, list)}>Yes, apply to {list.length.toLocaleString()}</Button>
                   </DialogFooter>
                 </>
               )
