@@ -11,8 +11,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { downloadText } from "@/lib/rendition-cleanup"
 import { StepMarker, stepCardClass, type StepState } from "@/rendition-cleanup"
-import { type AdminUser, type UserKind, type UserChange, KIND_LABEL, kindsOf, loadUsers, loadGroups, loadRightFunctions, myUserId, runUserChange, describeChange, inverse, daysSince, usersCsv } from "@/lib/user-admin"
-import { UserEditor, type EditorKind } from "@/user-admin-editor"
+import { type AdminUser, type UserKind, type UserChange, KIND_LABEL, kindsOf, loadUsers, loadGroups, loadRightFunctions, loadSystemTypeNames, loadSystemTypeLabels, STANDARD_LANDING, myUserId, runUserChange, describeChange, inverse, daysSince, usersCsv } from "@/lib/user-admin"
+import { UserEditor, type EditorKind, type LandingInfo } from "@/user-admin-editor"
 
 // User Admin: Aprimo users as Marketing Operations keeps them (lib/user-admin.ts).
 //  1. Users: every user, read once, filtered here: active or not, last login older than N days (or never), kind
@@ -44,6 +44,8 @@ export function UserAdminPage() {
   const [me, setMe] = useState<number | null>(null)
   const [functions, setFunctions] = useState<Map<number, string>>(new Map())
   const [editor, setEditor] = useState<EditorKind | null>(null)
+  const [landing, setLanding] = useState<LandingInfo & { loaded: boolean }>({ loading: false, loaded: false, types: [], type: null, labels: new Map(), error: null })
+  const LANDING_KEY = `user-admin.landing-type:${env}`
   const [loading, setLoading] = useState<{ n: number; total: number | null } | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const stopLoad = useRef(false)
@@ -130,7 +132,36 @@ export function UserAdminPage() {
     downloadText(usersCsv(list, groupNames, `${env} · ${what}`, results), `users-${env}-${stamp}.csv`)
   }
 
-  const names = { groups: groupNames, functions }
+  const names = { groups: groupNames, functions, landing: landing.labels }
+
+  /** Looks up the landing page names the first time the editor opens: a lookup list named like "landing", or the one chosen before. */
+  async function openLandingEditor() {
+    setEditor("landing")
+    if (landing.loaded || landing.loading || !client) return
+    setLanding((l) => ({ ...l, loading: true, error: null }))
+    try {
+      const types = await loadSystemTypeNames(client)
+      let saved: string | null = null
+      try { saved = localStorage.getItem(LANDING_KEY) } catch { /* private window */ }
+      const guess = (saved && types.includes(saved) ? saved : null) ?? types.find((t) => /landing/i.test(t)) ?? null
+      const labels = guess ? await loadSystemTypeLabels(client, guess).catch(() => new Map<number, string>()) : new Map<number, string>()
+      const builtin = !labels.size
+      setLanding({ loading: false, loaded: true, types, type: guess, labels: builtin ? new Map(STANDARD_LANDING) : labels, builtin, error: guess && builtin ? `${guess} had no readable names` : null })
+    } catch (e) {
+      setLanding({ loading: false, loaded: true, types: [], type: null, labels: new Map(STANDARD_LANDING), builtin: true, error: e instanceof Error ? e.message : String(e) })
+    }
+  }
+  async function pickLandingType(name: string) {
+    if (!client) return
+    setLanding((l) => ({ ...l, loading: true, type: name, error: null }))
+    try {
+      const labels = await loadSystemTypeLabels(client, name)
+      try { localStorage.setItem(LANDING_KEY, name) } catch { /* private window */ }
+      setLanding((l) => ({ ...l, loading: false, labels: labels.size ? labels : new Map(STANDARD_LANDING), builtin: !labels.size, error: labels.size ? null : `${name} had no readable names` }))
+    } catch (e) {
+      setLanding((l) => ({ ...l, loading: false, labels: new Map(STANDARD_LANDING), builtin: true, error: e instanceof Error ? e.message : String(e) }))
+    }
+  }
 
   /** Whether a change would do anything to this user, judged from the list (groups and rights are re-checked fresh). */
   function needsChange(u: AdminUser, c: UserChange): boolean {
@@ -333,7 +364,7 @@ export function UserAdminPage() {
             <div className="flex flex-wrap gap-2">
               <Button variant="outline" onClick={() => setConfirm({ kind: "passwordExpires", on: true })} disabled={busy || !selectedUsers.some((u) => !u.passwordExpires)}><Clock className="w-4 h-4" /> Passwords expire ({selectedUsers.filter((u) => !u.passwordExpires).length.toLocaleString()})</Button>
               <Button variant="outline" onClick={() => setConfirm({ kind: "passwordExpires", on: false })} disabled={busy || !selectedUsers.some((u) => u.passwordExpires)}><Clock className="w-4 h-4" /> Passwords don&apos;t expire ({selectedUsers.filter((u) => u.passwordExpires).length.toLocaleString()})</Button>
-              <Button variant="outline" onClick={() => setEditor("landing")} disabled={busy || !selectedUsers.length}><Home className="w-4 h-4" /> Landing page…</Button>
+              <Button variant="outline" onClick={openLandingEditor} disabled={busy || !selectedUsers.length}><Home className="w-4 h-4" /> Landing page…</Button>
               <Button variant="outline" onClick={() => setEditor("groups")} disabled={busy || !selectedUsers.length}><Users className="w-4 h-4" /> Groups…</Button>
               <Button variant="outline" onClick={() => setEditor("rights")} disabled={busy || !selectedUsers.length}><ShieldCheck className="w-4 h-4" /> Rights…</Button>
             </div>
@@ -366,7 +397,7 @@ export function UserAdminPage() {
           </CardContent>
         </Card>
 
-        <UserEditor kind={editor} data={editorData} userCount={selectedUsers.length} onClose={() => setEditor(null)} onSubmit={(c) => { setEditor(null); setConfirm(c) }} />
+        <UserEditor kind={editor} data={editorData} landing={landing} onPickType={pickLandingType} userCount={selectedUsers.length} onClose={() => setEditor(null)} onSubmit={(c) => { setEditor(null); setConfirm(c) }} />
 
         <Dialog open={!!confirm} onOpenChange={(o) => !o && setConfirm(null)}>
           <DialogContent>
@@ -388,7 +419,7 @@ export function UserAdminPage() {
                         {confirm.kind === "active" && confirm.active && <p>Reactivated users can sign in again with their existing credentials.</p>}
                         {confirm.kind === "resetpin" && <p className="text-amber-700 dark:text-amber-400">This invalidates each user&apos;s current credential: they have to set a new one before they can sign in again. It can&apos;t be undone.</p>}
                         {confirm.kind === "passwordExpires" && <p>{confirm.on ? "Each user's password will expire on Aprimo's usual schedule." : "Each user's password will stop expiring."}</p>}
-                        {confirm.kind === "landingPage" && <p>Each user lands on page {confirm.page} after they sign in. The previous page isn&apos;t kept, so this can&apos;t be undone from here.</p>}
+                        {confirm.kind === "landingPage" && <p>Each user lands on page {landing.labels.get(confirm.page) ? `"${landing.labels.get(confirm.page)}" (${confirm.page})` : confirm.page} after they sign in. The previous page isn&apos;t kept, so this can&apos;t be undone from here.</p>}
                         {confirm.kind === "groups" && <p className="text-amber-700 dark:text-amber-400">Group membership decides what these users can see and do. Each user is read first, the group list is changed and written back, then read again to check it stuck; the first user goes alone and the run stops if that check fails.</p>}
                         {confirm.kind === "rights" && <p className="text-amber-700 dark:text-amber-400">Rights decide what these users can do in Aprimo. Each user is read first, the change is made to their directly granted rights (rights from groups are untouched) and read back to check it; the first user goes alone and the run stops if that check fails.</p>}
                         {selected.has(me ?? -1) && <p className="text-xs text-muted-foreground">Your own account is left out.</p>}

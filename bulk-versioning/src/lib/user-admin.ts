@@ -146,7 +146,7 @@ export type UserChange =
   /** Remove entries match the function and, when domainId isn't null, that domain. */
   | { kind: "rights"; add: UserRight[]; remove: Array<{ functionId: number; domainId: number | null }> }
 
-export interface Names { groups: Map<number, string>; functions: Map<number, string> }
+export interface Names { groups: Map<number, string>; functions: Map<number, string>; landing?: Map<number, string> }
 const list = (xs: string[]) => (xs.length > 3 ? `${xs.slice(0, 3).join(", ")} and ${xs.length - 3} more` : xs.join(", "))
 
 export function describeChange(c: UserChange, n?: Names): string {
@@ -156,7 +156,7 @@ export function describeChange(c: UserChange, n?: Names): string {
     case "active": return c.active ? "Reactivate" : "Deactivate"
     case "resetpin": return "Reset PIN"
     case "passwordExpires": return c.on ? "Make passwords expire" : "Make passwords not expire"
-    case "landingPage": return `Set the landing page to ${c.page}`
+    case "landingPage": return `Set the landing page to ${n?.landing?.get(c.page) ?? c.page}`
     case "groups": return [c.add.length ? `Add to ${list(c.add.map(g))}` : "", c.remove.length ? `Remove from ${list(c.remove.map(g))}` : ""].filter(Boolean).join(" · ")
     case "rights": return [c.add.length ? `Grant ${list(c.add.map((r) => `${f(r.functionId)} (domain ${r.domainId})`))}` : "", c.remove.length ? `Revoke ${list(c.remove.map((r) => `${f(r.functionId)}${r.domainId == null ? "" : ` (domain ${r.domainId})`}`))}` : ""].filter(Boolean).join(" · ")
   }
@@ -238,6 +238,54 @@ export async function runUserChange(client: AprimoClient, user: AdminUser, c: Us
       return sameSet(got, next.map(rightKey)) ? {} : { error: `Aprimo accepted the update, but the rights afterwards don't match what was sent (${got.length} now, ${next.length} expected)` }
     }
   }
+}
+
+const firstArray = (data: Any): Any[] => {
+  if (Array.isArray(data)) return data
+  const emb = data?._embedded
+  const inEmb = emb && Object.values(emb).find(Array.isArray)
+  return (inEmb as Any[]) ?? (Object.values(data ?? {}).find(Array.isArray) as Any[]) ?? []
+}
+
+/**
+ * The landing pages Aprimo's own user screen offers (Preferred Landing Page on a user's record, read on ps3; id 4 isn't
+ * offered there). Used for names when the lookup list can't be found or read; a tenant's list is preferred.
+ */
+export const STANDARD_LANDING: Array<[number, string]> = [[1, "Marketing Operations"], [2, "DAM Central"], [3, "DAM Assets"], [5, "DAM UI"], [6, "Administration"], [7, "Brand Portal"]]
+
+/** The tenant's system-type names (Aprimo's lookup lists), from GET /api/system-types. */
+export async function loadSystemTypeNames(client: AprimoClient): Promise<string[]> {
+  const r = await client.productivity.systemTypes.get()
+  if (!r.ok) throw new Error(errorOf(r, "Couldn't list Aprimo's lookup lists"))
+  return firstArray(r.data).map((x: Any) => String(typeof x === "string" ? x : x?.systemTypeName ?? x?.type?.systemTypeName ?? x?.name ?? "")).filter(Boolean).sort((a, b) => a.localeCompare(b))
+}
+
+/**
+ * Id → label for one system type: its items (GET /api/system-types/{name}) carry a systemTypeId and a resourceId,
+ * and the label is that resource (GET /api/resources/{resourceId}), a few at a time.
+ */
+export async function loadSystemTypeLabels(client: AprimoClient, typeName: string): Promise<Map<number, string>> {
+  const r = await client.productivity.systemTypes.getByName(typeName, { limit: 200 } as never)
+  if (!r.ok) throw new Error(errorOf(r, `Couldn't read ${typeName}`))
+  const items = firstArray(r.data).slice(0, 200)
+  const out = new Map<number, string>()
+  let next = 0
+  async function worker() {
+    while (next < items.length) {
+      const it = items[next++]
+      const id = Number(it.systemTypeId ?? it.id)
+      if (!Number.isFinite(id)) continue
+      let label = ""
+      if (it.resourceId) {
+        const res = await client.productivity.resources.getById(String(it.resourceId))
+        const d: Any = res.ok ? res.data : null
+        label = String(d?.value ?? d?.text ?? d?.name ?? d?.label ?? (typeof d === "string" ? d : "") ?? "")
+      }
+      out.set(id, label || String(it.name ?? it.resourceId ?? `#${id}`))
+    }
+  }
+  await Promise.all([worker(), worker(), worker()])
+  return out
 }
 
 /** Function id → name, from GET /api/domain-rights (empty when it can't be read). */

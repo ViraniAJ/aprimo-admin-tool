@@ -16,6 +16,18 @@ import type { UserChange } from "@/lib/user-admin"
 
 export type EditorKind = "landing" | "groups" | "rights"
 
+/** Where landing page names come from: one of Aprimo's lookup lists (system types), found by name or chosen. */
+export interface LandingInfo {
+  loading: boolean
+  /** Every lookup list on the tenant, for choosing when none is named like a landing page. */
+  types: string[]
+  type: string | null
+  labels: Map<number, string>
+  error: string | null
+  /** The names are Aprimo's standard ones, not read from the tenant. */
+  builtin?: boolean
+}
+
 export interface EditorData {
   groups: Map<number, string>
   functions: Map<number, string>
@@ -51,7 +63,7 @@ function Pick({ items, picked, toggle, placeholder }: { items: Array<[number, st
   )
 }
 
-export function UserEditor({ kind, data, userCount, onClose, onSubmit }: { kind: EditorKind | null; data: EditorData; userCount: number; onClose: () => void; onSubmit: (c: UserChange) => void }) {
+export function UserEditor({ kind, data, landing, onPickType, userCount, onClose, onSubmit }: { kind: EditorKind | null; data: EditorData; landing: LandingInfo; onPickType: (name: string) => void; userCount: number; onClose: () => void; onSubmit: (c: UserChange) => void }) {
   const [mode, setMode] = useState<"add" | "remove">("add")
   const [picked, setPicked] = useState<Set<number>>(new Set())
   const [page, setPage] = useState("")
@@ -60,7 +72,11 @@ export function UserEditor({ kind, data, userCount, onClose, onSubmit }: { kind:
 
   const groupItems = useMemo(() => Array.from(data.groups.entries()).sort((a, b) => a[1].localeCompare(b[1])), [data.groups])
   const fnItems = useMemo(() => Array.from(data.functions.entries()).sort((a, b) => a[1].localeCompare(b[1])), [data.functions])
-  const landingItems = useMemo(() => Array.from(data.landing.entries()).sort((a, b) => b[1] - a[1]), [data.landing])
+  // Pages in use, plus any the lookup list has that no user has yet; named when the lookup found their labels.
+  const landingItems = useMemo(() => {
+    const ids = new Set<number>([...data.landing.keys(), ...landing.labels.keys()])
+    return Array.from(ids).map((id) => ({ id, label: landing.labels.get(id) ?? "", users: data.landing.get(id) ?? 0 })).sort((a, b) => b.users - a.users || a.id - b.id)
+  }, [data.landing, landing.labels])
   const domainItems = useMemo(() => Array.from(data.domains.entries()).sort((a, b) => b[1] - a[1]), [data.domains])
   const domainId = num(domain)
 
@@ -97,14 +113,24 @@ export function UserEditor({ kind, data, userCount, onClose, onSubmit }: { kind:
 
               {kind === "landing" && (
                 <div className="flex flex-col gap-2">
-                  <p className="text-xs text-muted-foreground">Aprimo doesn&apos;t list landing pages, so these are the ids already set on users in this environment. Choose one, or type an id.</p>
+                  <p className="text-xs text-muted-foreground">{landing.loading ? "Looking up the landing page names in Aprimo…" : landing.builtin ? "Aprimo's own landing pages (the names on a user's record); the tenant's list couldn't be read. Choose one, or type an id." : landing.labels.size ? <>Names from Aprimo&apos;s <span className="font-mono">{landing.type}</span> list. Choose one, or type an id.</> : "Aprimo's landing page names weren't found, so these are the ids already set on users. Choose one, or type an id."}</p>
+                  {!landing.loading && (!landing.labels.size || landing.builtin) && landing.types.length > 0 && (
+                    <div className="flex flex-col gap-1">
+                      <label className="text-xs text-muted-foreground">{landing.builtin ? "Or read the names from one of Aprimo's lists" : "Which Aprimo list holds the landing pages?"} ({landing.types.length} lists)</label>
+                      <select className="h-8 rounded-md border border-border bg-background px-2 text-sm" value={landing.type ?? ""} onChange={(e) => e.target.value && onPickType(e.target.value)}>
+                        <option value="">Choose a list…</option>
+                        {landing.types.map((t) => <option key={t} value={t}>{t}</option>)}
+                      </select>
+                      {landing.error && <p className="text-[11px] text-destructive">{landing.error}</p>}
+                    </div>
+                  )}
                   {landingItems.length > 0 && (
-                    <div className="max-h-40 overflow-y-auto divide-y divide-border rounded-md border border-border">
-                      {landingItems.map(([id, n]) => (
-                        <label key={id} className="flex items-center gap-2 px-3 py-1.5 text-sm cursor-pointer hover:bg-muted/60">
-                          <input type="radio" name="landing" checked={pageId === id} onChange={() => setPage(String(id))} />
-                          <span className="flex-1">Landing page {id}</span>
-                          <span className="text-[11px] text-muted-foreground">{n.toLocaleString()} user{n === 1 ? "" : "s"}</span>
+                    <div className="max-h-48 overflow-y-auto divide-y divide-border rounded-md border border-border">
+                      {landingItems.map((p) => (
+                        <label key={p.id} className="flex items-center gap-2 px-3 py-1.5 text-sm cursor-pointer hover:bg-muted/60">
+                          <input type="radio" name="landing" checked={pageId === p.id} onChange={() => setPage(String(p.id))} />
+                          <span className="flex-1 truncate">{p.label || `Landing page ${p.id}`} <span className="text-[11px] text-muted-foreground font-mono">{p.id}</span></span>
+                          <span className="text-[11px] text-muted-foreground">{p.users.toLocaleString()} user{p.users === 1 ? "" : "s"}</span>
                         </label>
                       ))}
                     </div>
