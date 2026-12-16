@@ -469,6 +469,7 @@ async function init() {
   $("tileRenditionCleanup").onclick = () => { window.location.href = "bulk-versioning.html?tool=cleanup" }
   $("tileMetadataExport").onclick = () => { window.location.href = "bulk-versioning.html?tool=export" }
   $("tileRecordActions").onclick = () => { window.location.href = "bulk-versioning.html?tool=actions" }
+  $("tileUserAdmin").onclick = () => { window.location.href = "bulk-versioning.html?tool=users" }
 
   // Classifications tool controls
   $("reloadBtn").onclick = () => load()
