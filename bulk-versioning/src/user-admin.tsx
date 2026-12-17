@@ -11,11 +11,11 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { downloadText } from "@/lib/rendition-cleanup"
 import { StepMarker, stepCardClass, type StepState } from "@/rendition-cleanup"
-import { type AdminUser, type UserKind, type UserChange, KIND_LABEL, kindsOf, loadUsers, loadGroups, loadRightFunctions, loadSystemTypeNames, loadSystemTypeLabels, STANDARD_LANDING, myUserId, runUserChange, describeChange, inverse, daysSince, usersCsv } from "@/lib/user-admin"
+import { type AdminUser, type UserChange, USER_TYPE_NAME, userTypeName, loadUsers, loadGroups, loadRightFunctions, loadSystemTypeNames, loadSystemTypeLabels, STANDARD_LANDING, myUserId, runUserChange, describeChange, inverse, daysSince, usersCsv } from "@/lib/user-admin"
 import { UserEditor, type EditorKind, type LandingInfo } from "@/user-admin-editor"
 
 // User Admin: Aprimo users as Marketing Operations keeps them (lib/user-admin.ts).
-//  1. Users: every user, read once, filtered here: active or not, last login older than N days (or never), kind
+//  1. Users: every user, read once, filtered here: active or not, last login older than N days (or never), user type
 //     (application, portal, review, ad hoc), group, text. Export the filtered users to CSV. Nothing is changed.
 //  2. Act on the ticked users: deactivate / reactivate, reset the PIN, make passwords expire (or not), set the
 //     landing page, add or remove groups, grant or revoke rights. One request per user, two at a time, each result
@@ -53,7 +53,7 @@ export function UserAdminPage() {
   const [status, setStatus] = useState<Status>("active")
   const [login, setLogin] = useState<LoginFilter>("older")
   const [days, setDays] = useState("90")
-  const [kinds, setKinds] = useState<Set<UserKind>>(new Set())
+  const [types, setTypes] = useState<Set<number>>(new Set())
   const [group, setGroup] = useState("")
   const [text, setText] = useState("")
   const [showAll, setShowAll] = useState(false)
@@ -100,12 +100,12 @@ export function UserAdminPage() {
       if (status !== "all" && u.active !== (status === "active")) return false
       if (login === "never" && u.lastLogin) return false
       if (login === "older") { const d = daysSince(u.lastLogin); if (d != null && d < nDays) return false }
-      if (kinds.size && !kindsOf(u).some((k) => kinds.has(k))) return false
+      if (types.size && (u.userType == null || !types.has(u.userType))) return false
       if (g != null && !u.groups.includes(g)) return false
       if (q && ![fullName(u), u.loginId, u.email, u.company].some((s) => s.toLowerCase().includes(q))) return false
       return true
     })
-  }, [users, status, login, nDays, kinds, group, text])
+  }, [users, status, login, nDays, types, group, text])
   const shown = matches.slice(0, showAll ? MAX_SHOWN : PREVIEW_ROWS)
   const selectable = (u: AdminUser) => u.id !== me
   const selectedUsers = useMemo(() => (users ?? []).filter((u) => selected.has(u.id) && selectable(u)), [users, selected, me]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -115,7 +115,7 @@ export function UserAdminPage() {
   const filterLabel = () => [
     status === "all" ? "all users" : `${status} users`,
     login === "older" ? `no login in ${nDays} days (or never)` : login === "never" ? "never logged in" : "",
-    kinds.size ? Array.from(kinds).map((k) => KIND_LABEL[k]).join("/") : "",
+    types.size ? Array.from(types).map(userTypeName).join("/") : "",
     group ? `group ${groupNames.get(Number(group)) ?? group}` : "",
     text.trim() ? `"${text.trim()}"` : "",
   ].filter(Boolean).join(" · ")
@@ -228,6 +228,14 @@ export function UserAdminPage() {
     return { groups: groupNames, functions, landing, domains }
   }, [users, groupNames, functions])
 
+  /** The user types present, with how many users have each (the known ones in Aprimo's order, then any others). */
+  const userTypes = useMemo(() => {
+    const counts = new Map<number, number>()
+    for (const u of users ?? []) if (u.userType != null) counts.set(u.userType, (counts.get(u.userType) ?? 0) + 1)
+    const known = Object.keys(USER_TYPE_NAME).map(Number).filter((t) => counts.has(t))
+    return [...known, ...Array.from(counts.keys()).filter((t) => !(t in USER_TYPE_NAME)).sort((a, b) => a - b)].map((t) => [t, counts.get(t)!] as [number, number])
+  }, [users])
+
   const step1: StepState = users ? "done" : "active"
   const step2: StepState = !selectedUsers.length && !run ? "locked" : run && !run.running ? "done" : "active"
   const busy = !!loading || !!run?.running
@@ -275,11 +283,11 @@ export function UserAdminPage() {
                     {login === "older" && <><Input className="h-7 w-16 text-xs tabular-nums" value={days} onChange={(e) => setDays(e.target.value)} inputMode="numeric" /> days <span className="text-muted-foreground">(never logged in counts too)</span></>}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-muted-foreground w-16">Kind</span>
-                    {(Object.keys(KIND_LABEL) as UserKind[]).map((k) => (
-                      <button key={k} onClick={() => setKinds((prev) => { const n = new Set(prev); if (n.has(k)) n.delete(k); else n.add(k); return n })} className={`rounded-full border px-2.5 py-1 transition-colors ${kinds.has(k) ? "bg-primary text-primary-foreground border-primary" : "bg-card border-border hover:bg-muted"}`}>{KIND_LABEL[k]}</button>
+                    <span className="text-muted-foreground w-16">User type</span>
+                    {userTypes.map(([t, n]) => (
+                      <button key={t} onClick={() => setTypes((prev) => { const next = new Set(prev); if (next.has(t)) next.delete(t); else next.add(t); return next })} className={`rounded-full border px-2.5 py-1 transition-colors ${types.has(t) ? "bg-primary text-primary-foreground border-primary" : "bg-card border-border hover:bg-muted"}`}>{userTypeName(t)} <span className="opacity-70">{n.toLocaleString()}</span></button>
                     ))}
-                    {kinds.size > 0 && <button className="text-muted-foreground hover:underline" onClick={() => setKinds(new Set())}>any kind</button>}
+                    {types.size > 0 && <button className="text-muted-foreground hover:underline" onClick={() => setTypes(new Set())}>any type</button>}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-muted-foreground w-16">Group</span>
@@ -311,7 +319,7 @@ export function UserAdminPage() {
                         <TableHead>User</TableHead>
                         <TableHead>Status</TableHead>
                         <TableHead>Last login</TableHead>
-                        <TableHead>Kind</TableHead>
+                        <TableHead>User type</TableHead>
                         <TableHead>Groups</TableHead>
                       </TableRow>
                     </TableHeader>
@@ -331,7 +339,7 @@ export function UserAdminPage() {
                               {u.pinReset && <Badge variant="outline" className="ml-1 text-[10px] text-amber-700 border-amber-500/60">PIN reset</Badge>}
                             </TableCell>
                             <TableCell className="text-xs whitespace-nowrap">{u.lastLogin ? <>{fmtDate(u.lastLogin)}<span className="block text-[11px] text-muted-foreground">{d === 0 ? "today" : `${d!.toLocaleString()} day${d === 1 ? "" : "s"} ago`}</span></> : <span className="text-muted-foreground">never</span>}</TableCell>
-                            <TableCell className="text-xs">{kindsOf(u).map((k) => KIND_LABEL[k]).join(", ")}</TableCell>
+                            <TableCell className="text-xs">{userTypeName(u.userType)}</TableCell>
                             <TableCell className="text-xs text-muted-foreground max-w-[16rem] truncate" title={gs.join(", ")}>{gs.slice(0, 2).join(", ")}{gs.length > 2 ? ` +${gs.length - 2}` : ""}</TableCell>
                           </TableRow>
                         )

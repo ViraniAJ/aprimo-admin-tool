@@ -32,10 +32,8 @@ export interface AdminUser {
   pinReset: boolean
   passwordExpires: boolean
   passwordSetDate: string | null
-  applicationUser: boolean
-  portalUser: boolean
-  reviewUser: boolean
-  adHocUser: boolean
+  /** The numeric User Type (see USER_TYPE_NAME), or null when the record has none. */
+  userType: number | null
   groups: number[]
   /** The linked DAM user, when there is one. */
   damUserId: string | null
@@ -47,12 +45,9 @@ export interface AdminUser {
 
 const toRight = (r: Any): UserRight => ({ functionId: Number(r.functionID ?? r.functionId), domainId: Number(r.domainID ?? r.domainId) })
 
-export type UserKind = "application" | "portal" | "review" | "adhoc"
-export const KIND_LABEL: Record<UserKind, string> = { application: "Application", portal: "Portal", review: "Review", adhoc: "Ad hoc" }
-export const kindsOf = (u: AdminUser): UserKind[] => [
-  ...(u.applicationUser ? ["application" as const] : []), ...(u.portalUser ? ["portal" as const] : []),
-  ...(u.reviewUser ? ["review" as const] : []), ...(u.adHocUser ? ["adhoc" as const] : []),
-]
+/** The User Type options on a user's record in Aprimo (the dropdown, read on ps3): sent as the number. */
+export const USER_TYPE_NAME: Record<number, string> = { 0: "None", 1: "Full", 2: "Contributor", 3: "Consumer" }
+export const userTypeName = (t: number | null) => (t == null ? "" : USER_TYPE_NAME[t] ?? `Type ${t}`)
 
 const PAGE = 100
 const flag = (v: unknown) => v === true || v === 1 || v === "1" || v === "true"
@@ -70,10 +65,7 @@ function toUser(u: Any): AdminUser {
     pinReset: flag(u.isPinReset),
     passwordExpires: flag(u.passwordExpires),
     passwordSetDate: u.passwordSetDate ? String(u.passwordSetDate) : null,
-    applicationUser: flag(u.applicationUser),
-    portalUser: flag(u.portalUser),
-    reviewUser: flag(u.reviewUser),
-    adHocUser: flag(u.adHocUser),
+    userType: u.userType != null && u.userType !== "" ? Number(u.userType) : null,
     groups: Array.isArray(u.groups) ? u.groups.map(Number) : [],
     damUserId: u.adamUserId ? String(u.adamUserId) : null,
     landingPage: u.preferredLandingPage != null ? Number(u.preferredLandingPage) : null,
@@ -313,10 +305,10 @@ const csvCell = (v: unknown) => {
 }
 
 export function usersCsv(users: AdminUser[], groupNames: Map<number, string>, meta: string, results?: Map<number, string>): string {
-  const header = ["user_id", "login_id", "email", "first_name", "last_name", "company", "active", "last_login", "days_since_login", "pin_reset", "password_expires", "password_set", "landing_page", "kinds", "groups", "dam_user_id", ...(results ? ["result"] : [])]
+  const header = ["user_id", "login_id", "email", "first_name", "last_name", "company", "active", "last_login", "days_since_login", "pin_reset", "password_expires", "password_set", "landing_page", "user_type", "groups", "dam_user_id", ...(results ? ["result"] : [])]
   const rows = users.map((u) => [
     u.id, u.loginId, u.email, u.firstName, u.lastName, u.company, u.active ? "yes" : "no", u.lastLogin ?? "never", daysSince(u.lastLogin) ?? "",
-    u.pinReset ? "yes" : "no", u.passwordExpires ? "yes" : "no", u.passwordSetDate ?? "", u.landingPage ?? "", kindsOf(u).map((k) => KIND_LABEL[k]).join(" | "),
+    u.pinReset ? "yes" : "no", u.passwordExpires ? "yes" : "no", u.passwordSetDate ?? "", u.landingPage ?? "", userTypeName(u.userType),
     u.groups.map((g) => groupNames.get(g) ?? g).join(" | "), u.damUserId ?? "", ...(results ? [results.get(u.id) ?? ""] : []),
   ])
   return [`# User Admin · ${meta} · ${new Date().toISOString()}`, header.join(","), ...rows.map((r) => r.map(csvCell).join(","))].join("\r\n") + "\r\n"
