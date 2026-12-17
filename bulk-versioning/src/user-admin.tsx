@@ -44,6 +44,7 @@ export function UserAdminPage() {
   const [me, setMe] = useState<number | null>(null)
   const [functions, setFunctions] = useState<Map<number, string>>(new Map())
   const [editor, setEditor] = useState<EditorKind | null>(null)
+  const [rawUser, setRawUser] = useState<AdminUser | null>(null)
   const [landing, setLanding] = useState<LandingInfo & { loaded: boolean }>({ loading: false, loaded: false, types: [], type: null, labels: new Map(), error: null })
   const LANDING_KEY = `user-admin.landing-type:${env}`
   const [loading, setLoading] = useState<{ n: number; total: number | null } | null>(null)
@@ -283,9 +284,9 @@ export function UserAdminPage() {
                     {login === "older" && <><Input className="h-7 w-16 text-xs tabular-nums" value={days} onChange={(e) => setDays(e.target.value)} inputMode="numeric" /> days <span className="text-muted-foreground">(never logged in counts too)</span></>}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-muted-foreground w-16">User type</span>
+                    <span className="text-muted-foreground w-16" title="The userType number on the API record, named as the User Type dropdown on a user's record in Aprimo names it. Click a user's name to see the whole record.">User type</span>
                     {userTypes.map(([t, n]) => (
-                      <button key={t} onClick={() => setTypes((prev) => { const next = new Set(prev); if (next.has(t)) next.delete(t); else next.add(t); return next })} className={`rounded-full border px-2.5 py-1 transition-colors ${types.has(t) ? "bg-primary text-primary-foreground border-primary" : "bg-card border-border hover:bg-muted"}`}>{userTypeName(t)} <span className="opacity-70">{n.toLocaleString()}</span></button>
+                      <button key={t} onClick={() => setTypes((prev) => { const next = new Set(prev); if (next.has(t)) next.delete(t); else next.add(t); return next })} className={`rounded-full border px-2.5 py-1 transition-colors ${types.has(t) ? "bg-primary text-primary-foreground border-primary" : "bg-card border-border hover:bg-muted"}`}>{userTypeName(t)} <span className="opacity-70">({t}) · {n.toLocaleString()}</span></button>
                     ))}
                     {types.size > 0 && <button className="text-muted-foreground hover:underline" onClick={() => setTypes(new Set())}>any type</button>}
                   </div>
@@ -331,7 +332,7 @@ export function UserAdminPage() {
                           <TableRow key={u.id} className={selected.has(u.id) ? "bg-primary/5" : ""}>
                             <TableCell><input type="checkbox" checked={selected.has(u.id)} onChange={() => toggle(u.id)} disabled={busy || !selectable(u)} title={selectable(u) ? undefined : "Your own account can't be changed here"} /></TableCell>
                             <TableCell className="min-w-0">
-                              <div className="text-sm truncate max-w-xs">{fullName(u)}{u.id === me && <Badge variant="outline" className="ml-1.5 text-[10px]">you</Badge>}</div>
+                              <div className="text-sm truncate max-w-xs"><button className="hover:underline underline-offset-2 text-left" title="Show the record as Aprimo returned it" onClick={() => setRawUser(u)}>{fullName(u)}</button>{u.id === me && <Badge variant="outline" className="ml-1.5 text-[10px]">you</Badge>}</div>
                               <div className="text-[11px] text-muted-foreground truncate max-w-xs">{u.loginId}{u.email && u.email !== u.loginId ? ` · ${u.email}` : ""}</div>
                             </TableCell>
                             <TableCell>
@@ -404,6 +405,29 @@ export function UserAdminPage() {
             )}
           </CardContent>
         </Card>
+
+        <Dialog open={!!rawUser} onOpenChange={(o) => !o && setRawUser(null)}>
+          <DialogContent className="max-w-2xl">
+            {rawUser && (
+              <>
+                <DialogHeader>
+                  <DialogTitle>{fullName(rawUser)}: the record as Aprimo returned it</DialogTitle>
+                  <DialogDescription asChild>
+                    <div className="space-y-2 text-xs">
+                      <p>This is what the Marketing Operations API gave for this user in the list. Compare it with the same user in Aprimo (for example, User Type on their record) to see which field matches what Aprimo shows.</p>
+                      <p>Shown as <strong>{userTypeName(rawUser.userType) || "no user type"}</strong> here from <span className="font-mono">userType = {String(rawUser.userType)}</span>.</p>
+                    </div>
+                  </DialogDescription>
+                </DialogHeader>
+                <pre className="max-h-96 overflow-auto rounded-md border border-border bg-muted/40 p-3 text-[11px] leading-snug">{JSON.stringify(Object.fromEntries(Object.entries(rawUser.raw).filter(([k]) => !/^(_links|_embedded)$/.test(k))), null, 2)}</pre>
+                <DialogFooter>
+                  <Button variant="outline" onClick={() => navigator.clipboard.writeText(JSON.stringify(rawUser.raw, null, 2)).then(() => toast.success("Record copied"))}>Copy</Button>
+                  <Button onClick={() => setRawUser(null)}>Close</Button>
+                </DialogFooter>
+              </>
+            )}
+          </DialogContent>
+        </Dialog>
 
         <UserEditor kind={editor} data={editorData} landing={landing} onPickType={pickLandingType} userCount={selectedUsers.length} onClose={() => setEditor(null)} onSubmit={(c) => { setEditor(null); setConfirm(c) }} />
 

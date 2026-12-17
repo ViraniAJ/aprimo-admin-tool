@@ -32,8 +32,10 @@ export interface AdminUser {
   pinReset: boolean
   passwordExpires: boolean
   passwordSetDate: string | null
-  /** The numeric User Type (see USER_TYPE_NAME), or null when the record has none. */
+  /** The numeric userType field of the API record (see USER_TYPE_NAME), or null when the record has none. */
   userType: number | null
+  /** The record as Aprimo returned it (for the "raw record" view). */
+  raw: Record<string, unknown>
   groups: number[]
   /** The linked DAM user, when there is one. */
   damUserId: string | null
@@ -66,6 +68,7 @@ function toUser(u: Any): AdminUser {
     passwordExpires: flag(u.passwordExpires),
     passwordSetDate: u.passwordSetDate ? String(u.passwordSetDate) : null,
     userType: u.userType != null && u.userType !== "" ? Number(u.userType) : null,
+    raw: u,
     groups: Array.isArray(u.groups) ? u.groups.map(Number) : [],
     damUserId: u.adamUserId ? String(u.adamUserId) : null,
     landingPage: u.preferredLandingPage != null ? Number(u.preferredLandingPage) : null,
