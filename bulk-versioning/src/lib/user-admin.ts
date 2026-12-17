@@ -32,8 +32,11 @@ export interface AdminUser {
   pinReset: boolean
   passwordExpires: boolean
   passwordSetDate: string | null
-  /** The numeric userType field of the API record (see USER_TYPE_NAME), or null when the record has none. */
-  userType: number | null
+  /** The three flags that make up the User Type (see userTypeOf). The API's own userType field is always 1. */
+  applicationUser: boolean
+  portalUser: boolean
+  reviewUser: boolean
+  adHocUser: boolean
   /** The record as Aprimo returned it (for the "raw record" view). */
   raw: Record<string, unknown>
   groups: number[]
@@ -47,9 +50,24 @@ export interface AdminUser {
 
 const toRight = (r: Any): UserRight => ({ functionId: Number(r.functionID ?? r.functionId), domainId: Number(r.domainID ?? r.domainId) })
 
-/** The User Type options on a user's record in Aprimo (the dropdown, read on ps3): sent as the number. */
-export const USER_TYPE_NAME: Record<number, string> = { 0: "None", 1: "Full", 2: "Contributor", 3: "Consumer" }
-export const userTypeName = (t: number | null) => (t == null ? "" : USER_TYPE_NAME[t] ?? `Type ${t}`)
+/**
+ * The User Type shown on a user's record in Aprimo (Full, Contributor, Consumer, None). The API's `userType` field
+ * is always 1; Aprimo's Postman collection defines the type by the flags: Full = applicationUser + portalUser +
+ * reviewUser, Contributor = portalUser + reviewUser (not applicationUser), Consumer = portalUser only. All three off
+ * is None; any other mix is "Other".
+ */
+export type UserType = "full" | "contributor" | "consumer" | "none" | "other"
+export const USER_TYPE_LABEL: Record<UserType, string> = { full: "Full", contributor: "Contributor", consumer: "Consumer", none: "None", other: "Other" }
+export const USER_TYPE_ORDER: UserType[] = ["full", "contributor", "consumer", "none", "other"]
+export function userTypeOf(u: Pick<AdminUser, "applicationUser" | "portalUser" | "reviewUser">): UserType {
+  const { applicationUser: a, portalUser: p, reviewUser: r } = u
+  if (a && p && r) return "full"
+  if (!a && p && r) return "contributor"
+  if (!a && p && !r) return "consumer"
+  if (!a && !p && !r) return "none"
+  return "other"
+}
+export const userTypeName = (u: AdminUser) => USER_TYPE_LABEL[userTypeOf(u)]
 
 const PAGE = 100
 const flag = (v: unknown) => v === true || v === 1 || v === "1" || v === "true"
@@ -67,7 +85,10 @@ function toUser(u: Any): AdminUser {
     pinReset: flag(u.isPinReset),
     passwordExpires: flag(u.passwordExpires),
     passwordSetDate: u.passwordSetDate ? String(u.passwordSetDate) : null,
-    userType: u.userType != null && u.userType !== "" ? Number(u.userType) : null,
+    applicationUser: flag(u.applicationUser),
+    portalUser: flag(u.portalUser),
+    reviewUser: flag(u.reviewUser),
+    adHocUser: flag(u.adHocUser),
     raw: u,
     groups: Array.isArray(u.groups) ? u.groups.map(Number) : [],
     damUserId: u.adamUserId ? String(u.adamUserId) : null,
@@ -195,15 +216,40 @@ const rightKey = (r: UserRight) => `${r.functionId}/${r.domainId}`
 
 export interface Outcome { error?: string; unchanged?: boolean }
 
+/** Record properties that change on their own when a user is saved. */
+const SELF_CHANGING = /^(_links|_embedded|modifiedOn|lastModifiedOn|lastModifiedDate)$/
+const brief = (v: unknown) => { const t = JSON.stringify(v) ?? "undefined"; return t.length > 40 ? `${t.slice(0, 37)}…` : t }
+
+/**
+ * A single-field update, checked: the record is read before and after, and anything that changed besides the
+ * intended field is reported. Aprimo's docs show a full record in their Update User example, so a one-field PUT
+ * might blank other fields; the first user of a run goes through this and the run stops if it did.
+ */
+async function guardedPut(client: AprimoClient, user: AdminUser, body: Record<string, unknown>): Promise<Outcome> {
+  const read = () => request(() => client.productivity.users.getById(user.id))
+  const before = await read()
+  const w = await request(() => client.productivity.users.update(user.id, body as never))
+  if ("error" in w) return { error: w.error }
+  const after = await read()
+  if ("error" in before || "error" in after) return {}
+  const b = before.data ?? {}
+  const a = after.data ?? {}
+  const touched = new Set(Object.keys(body))
+  const extra = Array.from(new Set([...Object.keys(b), ...Object.keys(a)])).filter((k) => !touched.has(k) && !SELF_CHANGING.test(k) && JSON.stringify(b[k]) !== JSON.stringify(a[k]))
+  return extra.length
+    ? { error: `Aprimo changed more than was asked: ${extra.slice(0, 6).map((k) => `${k} ${brief(b[k])} → ${brief(a[k])}`).join("; ")}${extra.length > 6 ? ` and ${extra.length - 6} more` : ""}. Check this user's record in Aprimo` }
+    : {}
+}
+
 /** Applies one change to one user. Groups and rights are read fresh first, merged, written whole and read back. */
-export async function runUserChange(client: AprimoClient, user: AdminUser, c: UserChange): Promise<Outcome> {
+export async function runUserChange(client: AprimoClient, user: AdminUser, c: UserChange, probe = false): Promise<Outcome> {
   const put = (body: Record<string, unknown>) => request(() => client.productivity.users.update(user.id, body as never))
   const fresh = () => request(() => client.productivity.users.getById(user.id))
   const done = (x: { data: Any } | { error: string }): Outcome => ("error" in x ? { error: x.error } : {})
   switch (c.kind) {
-    case "active": return done(await put({ activeFlag: c.active ? 1 : 0 }))
-    case "passwordExpires": return done(await put({ passwordExpires: c.on ? 1 : 0 }))
-    case "landingPage": return done(await put({ preferredLandingPage: c.page }))
+    case "active": return probe ? guardedPut(client, user, { activeFlag: c.active ? 1 : 0 }) : done(await put({ activeFlag: c.active ? 1 : 0 }))
+    case "passwordExpires": return probe ? guardedPut(client, user, { passwordExpires: c.on ? 1 : 0 }) : done(await put({ passwordExpires: c.on ? 1 : 0 }))
+    case "landingPage": return probe ? guardedPut(client, user, { preferredLandingPage: c.page }) : done(await put({ preferredLandingPage: c.page }))
     case "resetpin": return done(await request(() => client.productivity.users.resetPin(user.id)))
     case "groups": {
       const now = await fresh()
@@ -311,7 +357,7 @@ export function usersCsv(users: AdminUser[], groupNames: Map<number, string>, me
   const header = ["user_id", "login_id", "email", "first_name", "last_name", "company", "active", "last_login", "days_since_login", "pin_reset", "password_expires", "password_set", "landing_page", "user_type", "groups", "dam_user_id", ...(results ? ["result"] : [])]
   const rows = users.map((u) => [
     u.id, u.loginId, u.email, u.firstName, u.lastName, u.company, u.active ? "yes" : "no", u.lastLogin ?? "never", daysSince(u.lastLogin) ?? "",
-    u.pinReset ? "yes" : "no", u.passwordExpires ? "yes" : "no", u.passwordSetDate ?? "", u.landingPage ?? "", userTypeName(u.userType),
+    u.pinReset ? "yes" : "no", u.passwordExpires ? "yes" : "no", u.passwordSetDate ?? "", u.landingPage ?? "", userTypeName(u),
     u.groups.map((g) => groupNames.get(g) ?? g).join(" | "), u.damUserId ?? "", ...(results ? [results.get(u.id) ?? ""] : []),
   ])
   return [`# User Admin · ${meta} · ${new Date().toISOString()}`, header.join(","), ...rows.map((r) => r.map(csvCell).join(","))].join("\r\n") + "\r\n"

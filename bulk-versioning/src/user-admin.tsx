@@ -11,7 +11,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { downloadText } from "@/lib/rendition-cleanup"
 import { StepMarker, stepCardClass, type StepState } from "@/rendition-cleanup"
-import { type AdminUser, type UserChange, USER_TYPE_NAME, userTypeName, loadUsers, loadGroups, loadRightFunctions, loadSystemTypeNames, loadSystemTypeLabels, STANDARD_LANDING, myUserId, runUserChange, describeChange, inverse, daysSince, usersCsv } from "@/lib/user-admin"
+import { type AdminUser, type UserChange, type UserType, USER_TYPE_ORDER, USER_TYPE_LABEL, userTypeOf, userTypeName, loadUsers, loadGroups, loadRightFunctions, loadSystemTypeNames, loadSystemTypeLabels, STANDARD_LANDING, myUserId, runUserChange, describeChange, inverse, daysSince, usersCsv } from "@/lib/user-admin"
 import { UserEditor, type EditorKind, type LandingInfo } from "@/user-admin-editor"
 
 // User Admin: Aprimo users as Marketing Operations keeps them (lib/user-admin.ts).
@@ -54,7 +54,7 @@ export function UserAdminPage() {
   const [status, setStatus] = useState<Status>("active")
   const [login, setLogin] = useState<LoginFilter>("older")
   const [days, setDays] = useState("90")
-  const [types, setTypes] = useState<Set<number>>(new Set())
+  const [types, setTypes] = useState<Set<UserType>>(new Set())
   const [group, setGroup] = useState("")
   const [text, setText] = useState("")
   const [showAll, setShowAll] = useState(false)
@@ -101,7 +101,7 @@ export function UserAdminPage() {
       if (status !== "all" && u.active !== (status === "active")) return false
       if (login === "never" && u.lastLogin) return false
       if (login === "older") { const d = daysSince(u.lastLogin); if (d != null && d < nDays) return false }
-      if (types.size && (u.userType == null || !types.has(u.userType))) return false
+      if (types.size && !types.has(userTypeOf(u))) return false
       if (g != null && !u.groups.includes(g)) return false
       if (q && ![fullName(u), u.loginId, u.email, u.company].some((s) => s.toLowerCase().includes(q))) return false
       return true
@@ -116,7 +116,7 @@ export function UserAdminPage() {
   const filterLabel = () => [
     status === "all" ? "all users" : `${status} users`,
     login === "older" ? `no login in ${nDays} days (or never)` : login === "never" ? "never logged in" : "",
-    types.size ? Array.from(types).map(userTypeName).join("/") : "",
+    types.size ? Array.from(types).map((t) => USER_TYPE_LABEL[t]).join("/") : "",
     group ? `group ${groupNames.get(Number(group)) ?? group}` : "",
     text.trim() ? `"${text.trim()}"` : "",
   ].filter(Boolean).join(" · ")
@@ -183,8 +183,8 @@ export function UserAdminPage() {
     const state: Run = { change, label, users: list, done: 0, failed: new Map(), ok: new Set(), unchanged: new Set(), running: true }
     const publish = () => setRun({ ...state, failed: new Map(state.failed), ok: new Set(state.ok), unchanged: new Set(state.unchanged) })
     publish()
-    async function one(u: AdminUser) {
-      const o = await runUserChange(client!, u, change)
+    async function one(u: AdminUser, probe = false) {
+      const o = await runUserChange(client!, u, change, probe)
       if (o.error) state.failed.set(u.id, o.error)
       else if (o.unchanged) state.unchanged.add(u.id)
       else state.ok.add(u.id)
@@ -193,9 +193,10 @@ export function UserAdminPage() {
       return !o.error
     }
     let next = 0
-    // Groups and rights: the first user goes alone, so a refusal or a write that doesn't stick stops the run at one user.
-    if (change.kind === "groups" || change.kind === "rights") {
-      const good = await one(list[next++])
+    // Every change but a PIN reset: the first user goes alone and is read back, so a refusal, a write that doesn't stick
+    // or a change to anything else on their record stops the run at one user.
+    if (change.kind !== "resetpin") {
+      const good = await one(list[next++], true)
       if (!good) { state.aborted = `Stopped after the first user: ${state.failed.get(list[0].id)}`; next = list.length }
     }
     async function worker() {
@@ -231,10 +232,9 @@ export function UserAdminPage() {
 
   /** The user types present, with how many users have each (the known ones in Aprimo's order, then any others). */
   const userTypes = useMemo(() => {
-    const counts = new Map<number, number>()
-    for (const u of users ?? []) if (u.userType != null) counts.set(u.userType, (counts.get(u.userType) ?? 0) + 1)
-    const known = Object.keys(USER_TYPE_NAME).map(Number).filter((t) => counts.has(t))
-    return [...known, ...Array.from(counts.keys()).filter((t) => !(t in USER_TYPE_NAME)).sort((a, b) => a - b)].map((t) => [t, counts.get(t)!] as [number, number])
+    const counts = new Map<UserType, number>()
+    for (const u of users ?? []) { const t = userTypeOf(u); counts.set(t, (counts.get(t) ?? 0) + 1) }
+    return USER_TYPE_ORDER.filter((t) => counts.has(t)).map((t) => [t, counts.get(t)!] as [UserType, number])
   }, [users])
 
   const step1: StepState = users ? "done" : "active"
@@ -284,9 +284,9 @@ export function UserAdminPage() {
                     {login === "older" && <><Input className="h-7 w-16 text-xs tabular-nums" value={days} onChange={(e) => setDays(e.target.value)} inputMode="numeric" /> days <span className="text-muted-foreground">(never logged in counts too)</span></>}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-muted-foreground w-16" title="The userType number on the API record, named as the User Type dropdown on a user's record in Aprimo names it. Click a user's name to see the whole record.">User type</span>
+                    <span className="text-muted-foreground w-16" title="Aprimo's User Type, from the application, portal and review flags on the record (the API's own userType field is always 1). Click a user's name to see the whole record.">User type</span>
                     {userTypes.map(([t, n]) => (
-                      <button key={t} onClick={() => setTypes((prev) => { const next = new Set(prev); if (next.has(t)) next.delete(t); else next.add(t); return next })} className={`rounded-full border px-2.5 py-1 transition-colors ${types.has(t) ? "bg-primary text-primary-foreground border-primary" : "bg-card border-border hover:bg-muted"}`}>{userTypeName(t)} <span className="opacity-70">({t}) · {n.toLocaleString()}</span></button>
+                      <button key={t} onClick={() => setTypes((prev) => { const next = new Set(prev); if (next.has(t)) next.delete(t); else next.add(t); return next })} className={`rounded-full border px-2.5 py-1 transition-colors ${types.has(t) ? "bg-primary text-primary-foreground border-primary" : "bg-card border-border hover:bg-muted"}`}>{USER_TYPE_LABEL[t]} <span className="opacity-70">{n.toLocaleString()}</span></button>
                     ))}
                     {types.size > 0 && <button className="text-muted-foreground hover:underline" onClick={() => setTypes(new Set())}>any type</button>}
                   </div>
@@ -340,7 +340,7 @@ export function UserAdminPage() {
                               {u.pinReset && <Badge variant="outline" className="ml-1 text-[10px] text-amber-700 border-amber-500/60">PIN reset</Badge>}
                             </TableCell>
                             <TableCell className="text-xs whitespace-nowrap">{u.lastLogin ? <>{fmtDate(u.lastLogin)}<span className="block text-[11px] text-muted-foreground">{d === 0 ? "today" : `${d!.toLocaleString()} day${d === 1 ? "" : "s"} ago`}</span></> : <span className="text-muted-foreground">never</span>}</TableCell>
-                            <TableCell className="text-xs">{userTypeName(u.userType)}</TableCell>
+                            <TableCell className="text-xs">{userTypeName(u)}</TableCell>
                             <TableCell className="text-xs text-muted-foreground max-w-[16rem] truncate" title={gs.join(", ")}>{gs.slice(0, 2).join(", ")}{gs.length > 2 ? ` +${gs.length - 2}` : ""}</TableCell>
                           </TableRow>
                         )
@@ -415,7 +415,7 @@ export function UserAdminPage() {
                   <DialogDescription asChild>
                     <div className="space-y-2 text-xs">
                       <p>This is what the Marketing Operations API gave for this user in the list. Compare it with the same user in Aprimo (for example, User Type on their record) to see which field matches what Aprimo shows.</p>
-                      <p>Shown as <strong>{userTypeName(rawUser.userType) || "no user type"}</strong> here from <span className="font-mono">userType = {String(rawUser.userType)}</span>.</p>
+                      <p>Shown as <strong>{userTypeName(rawUser)}</strong> here, from <span className="font-mono">applicationUser = {String(rawUser.applicationUser)}, portalUser = {String(rawUser.portalUser)}, reviewUser = {String(rawUser.reviewUser)}</span> (Full: all three; Contributor: portal and review; Consumer: portal only). The API&apos;s own <span className="font-mono">userType</span> is always 1.</p>
                     </div>
                   </DialogDescription>
                 </DialogHeader>
@@ -454,6 +454,7 @@ export function UserAdminPage() {
                         {confirm.kind === "landingPage" && <p>Each user lands on page {landing.labels.get(confirm.page) ? `"${landing.labels.get(confirm.page)}" (${confirm.page})` : confirm.page} after they sign in. The previous page isn&apos;t kept, so this can&apos;t be undone from here.</p>}
                         {confirm.kind === "groups" && <p className="text-amber-700 dark:text-amber-400">Group membership decides what these users can see and do. Each user is read first, the group list is changed and written back, then read again to check it stuck; the first user goes alone and the run stops if that check fails.</p>}
                         {confirm.kind === "rights" && <p className="text-amber-700 dark:text-amber-400">Rights decide what these users can do in Aprimo. Each user is read first, the change is made to their directly granted rights (rights from groups are untouched) and read back to check it; the first user goes alone and the run stops if that check fails.</p>}
+                        {confirm.kind !== "resetpin" && confirm.kind !== "groups" && confirm.kind !== "rights" && <p className="text-xs text-muted-foreground">The first user is changed alone and their record read before and after; the run stops if anything other than this changed.</p>}
                         {selected.has(me ?? -1) && <p className="text-xs text-muted-foreground">Your own account is left out.</p>}
                         {!list.length && <p className="text-xs text-muted-foreground">Every ticked user is already as wanted.</p>}
                       </div>
