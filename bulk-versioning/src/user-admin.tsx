@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react"
-import { Loader2, RefreshCw, Download, UserX, UserCheck, KeyRound, Square, Search, AlertCircle, CheckCircle2, ChevronDown, ChevronUp, RotateCcw, Home, Users, ShieldCheck, Clock, Mail } from "lucide-react"
+import { Loader2, RefreshCw, Download, UserX, UserCheck, KeyRound, Square, Search, AlertCircle, CheckCircle2, ChevronDown, ChevronUp, RotateCcw, Home, Users, ShieldCheck, Clock, Mail, ExternalLink } from "lucide-react"
 import { toast } from "sonner"
 import { useAprimo } from "@/aprimo"
 import { Button } from "@/components/ui/button"
@@ -30,6 +30,8 @@ const MAX_SHOWN = 1000
 const PARALLEL = 2
 
 const fullName = (u: AdminUser) => [u.firstName, u.lastName].filter(Boolean).join(" ") || u.loginId
+/** The user's own page in Aprimo (Administration › Users): https://ps1.aprimo.com/MarketingOps/#/management/Users?PageID=2012&ID=35912&Mode=2 */
+const userPageUrl = (site: string, id: number) => `https://${site}.aprimo.com/MarketingOps/#/management/Users?PageID=2012&ID=${id}&Mode=2`
 const readOnly = () => !!(window as unknown as { armBridge?: { readOnly?: () => boolean } }).armBridge?.readOnly?.()
 const fmtDate = (iso: string | null) => (iso ? new Date(iso).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : "")
 
@@ -334,7 +336,7 @@ export function UserAdminPage() {
                           <TableRow key={u.id} className={selected.has(u.id) ? "bg-primary/5" : ""}>
                             <TableCell><input type="checkbox" checked={selected.has(u.id)} onChange={() => toggle(u.id)} disabled={busy || !selectable(u)} title={selectable(u) ? undefined : "Your own account can't be changed here"} /></TableCell>
                             <TableCell className="min-w-0">
-                              <div className="text-sm truncate max-w-xs"><button className="hover:underline underline-offset-2 text-left" title="Show the record as Aprimo returned it" onClick={() => setRawUser(u)}>{fullName(u)}</button>{u.id === me && <Badge variant="outline" className="ml-1.5 text-[10px]">you</Badge>}</div>
+                              <div className="text-sm truncate max-w-xs"><button className="hover:underline underline-offset-2 text-left" title="Show the record as Aprimo returned it" onClick={() => setRawUser(u)}>{fullName(u)}</button><a href={userPageUrl(env, u.id)} target="_blank" rel="noreferrer" className="ml-1.5 inline-flex align-middle text-muted-foreground hover:text-foreground" title="Open this user in Aprimo" aria-label={`Open ${fullName(u)} in Aprimo`}><ExternalLink className="w-3.5 h-3.5" /></a>{u.id === me && <Badge variant="outline" className="ml-1.5 text-[10px]">you</Badge>}</div>
                               <div className="text-[11px] text-muted-foreground truncate max-w-xs">{u.loginId}{u.email && u.email !== u.loginId ? ` · ${u.email}` : ""}</div>
                             </TableCell>
                             <TableCell>
@@ -424,6 +426,7 @@ export function UserAdminPage() {
                 </DialogHeader>
                 <pre className="max-h-96 overflow-auto rounded-md border border-border bg-muted/40 p-3 text-[11px] leading-snug">{JSON.stringify(Object.fromEntries(Object.entries(rawUser.raw).filter(([k]) => !/^(_links|_embedded)$/.test(k))), null, 2)}</pre>
                 <DialogFooter>
+                  <Button variant="outline" asChild><a href={userPageUrl(env, rawUser.id)} target="_blank" rel="noreferrer"><ExternalLink className="w-4 h-4" /> Open in Aprimo</a></Button>
                   <Button variant="outline" onClick={() => navigator.clipboard.writeText(JSON.stringify(rawUser.raw, null, 2)).then(() => toast.success("Record copied"))}>Copy</Button>
                   <Button onClick={() => setRawUser(null)}>Close</Button>
                 </DialogFooter>
