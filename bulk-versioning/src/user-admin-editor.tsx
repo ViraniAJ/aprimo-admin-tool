@@ -114,7 +114,7 @@ export function UserEditor({ kind, data, landing, onPickType, userCount, emails,
               {(kind === "groups" || kind === "rights") && (
                 <div className="inline-flex rounded-md border border-border p-0.5 text-xs" role="tablist">
                   {([["add", kind === "groups" ? "Add to groups" : "Grant rights"], ["remove", kind === "groups" ? "Remove from groups" : "Revoke rights"]] as const).map(([k, l]) => (
-                    <button key={k} role="tab" aria-selected={mode === k} onClick={() => setMode(k)} className={`rounded px-3 py-1 transition-colors ${mode === k ? "bg-primary text-primary-foreground" : "hover:bg-muted"}`}>{l}</button>
+                    <button key={k} role="tab" aria-selected={mode === k} onClick={() => setMode(k)} className={`rounded px-3 py-1 transition-colors ${mode === k ? "bg-primary !text-white" : "text-foreground hover:bg-muted"}`}>{l}</button>
                   ))}
                 </div>
               )}
@@ -123,7 +123,7 @@ export function UserEditor({ kind, data, landing, onPickType, userCount, emails,
                 <div className="flex flex-col gap-2">
                   <div className="inline-flex self-start rounded-md border border-border p-0.5 text-xs" role="tablist">
                     {([["replace", "Replace text"], ["set", "Set one address"]] as const).map(([k, l]) => (
-                      <button key={k} role="tab" aria-selected={emailMode === k} onClick={() => setEmailMode(k)} className={`rounded px-3 py-1 transition-colors ${emailMode === k ? "bg-primary text-primary-foreground" : "hover:bg-muted"}`}>{l}</button>
+                      <button key={k} role="tab" aria-selected={emailMode === k} onClick={() => setEmailMode(k)} className={`rounded px-3 py-1 transition-colors ${emailMode === k ? "bg-primary !text-white" : "text-foreground hover:bg-muted"}`}>{l}</button>
                     ))}
                   </div>
                   {emailMode === "replace" ? (
@@ -205,7 +205,7 @@ export function UserEditor({ kind, data, landing, onPickType, userCount, emails,
         </DialogHeader>
         <DialogFooter>
           <Button variant="outline" onClick={close}>Cancel</Button>
-          <Button onClick={submit} disabled={!ready}>Continue</Button>
+          <Button onClick={submit} disabled={!ready} className="disabled:opacity-100 disabled:bg-primary/40 disabled:!text-white">Continue</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
