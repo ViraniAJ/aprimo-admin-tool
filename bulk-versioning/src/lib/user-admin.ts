@@ -158,9 +158,23 @@ export type UserChange =
   | { kind: "resetpin" }
   | { kind: "passwordExpires"; on: boolean }
   | { kind: "landingPage"; page: number }
+  /** replace: swap text inside each user's email (case-insensitive), e.g. a domain; set: one exact address (one user). */
+  | { kind: "email"; mode: "replace"; find: string; with: string }
+  | { kind: "email"; mode: "set"; value: string }
   | { kind: "groups"; add: number[]; remove: number[] }
   /** Remove entries match the function and, when domainId isn't null, that domain. */
   | { kind: "rights"; add: UserRight[]; remove: Array<{ functionId: number; domainId: number | null }> }
+
+const EMAIL_SHAPE = /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/
+/** Why an address can't be used, or null when it can. */
+export const emailProblem = (e: string): string | null => (!e.trim() ? "empty" : e.length > 254 ? "longer than 254 characters" : EMAIL_SHAPE.test(e) ? null : "not a valid address")
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+/** What a user's email becomes under an email change; null when it would stay as it is. */
+export function nextEmail(email: string, c: Extract<UserChange, { kind: "email" }>): string | null {
+  const next = c.mode === "set" ? c.value.trim() : c.find ? email.replace(new RegExp(escapeRe(c.find), "gi"), () => c.with) : email
+  return next === email ? null : next
+}
 
 export interface Names { groups: Map<number, string>; functions: Map<number, string>; landing?: Map<number, string> }
 const list = (xs: string[]) => (xs.length > 3 ? `${xs.slice(0, 3).join(", ")} and ${xs.length - 3} more` : xs.join(", "))
@@ -173,6 +187,7 @@ export function describeChange(c: UserChange, n?: Names): string {
     case "resetpin": return "Reset PIN"
     case "passwordExpires": return c.on ? "Make passwords expire" : "Make passwords not expire"
     case "landingPage": return `Set the landing page to ${n?.landing?.get(c.page) ?? c.page}`
+    case "email": return c.mode === "set" ? `Set the email to ${c.value.trim()}` : `Change emails: "${c.find}" → "${c.with}"`
     case "groups": return [c.add.length ? `Add to ${list(c.add.map(g))}` : "", c.remove.length ? `Remove from ${list(c.remove.map(g))}` : ""].filter(Boolean).join(" · ")
     case "rights": return [c.add.length ? `Grant ${list(c.add.map((r) => `${f(r.functionId)} (domain ${r.domainId})`))}` : "", c.remove.length ? `Revoke ${list(c.remove.map((r) => `${f(r.functionId)}${r.domainId == null ? "" : ` (domain ${r.domainId})`}`))}` : ""].filter(Boolean).join(" · ")
   }
@@ -214,7 +229,7 @@ async function request(fn: () => Promise<Any>): Promise<{ data: Any } | { error:
 const sameSet = (a: Array<number | string>, b: Array<number | string>) => a.length === b.length && a.every((x) => b.includes(x))
 const rightKey = (r: UserRight) => `${r.functionId}/${r.domainId}`
 
-export interface Outcome { error?: string; unchanged?: boolean }
+export interface Outcome { error?: string; unchanged?: boolean; /** What was done, e.g. "old@x.com → new@x.com". */ detail?: string }
 
 /** Record properties that change on their own when a user is saved. */
 const SELF_CHANGING = /^(_links|_embedded|modifiedOn|lastModifiedOn|lastModifiedDate)$/
@@ -250,6 +265,14 @@ export async function runUserChange(client: AprimoClient, user: AdminUser, c: Us
     case "active": return probe ? guardedPut(client, user, { activeFlag: c.active ? 1 : 0 }) : done(await put({ activeFlag: c.active ? 1 : 0 }))
     case "passwordExpires": return probe ? guardedPut(client, user, { passwordExpires: c.on ? 1 : 0 }) : done(await put({ passwordExpires: c.on ? 1 : 0 }))
     case "landingPage": return probe ? guardedPut(client, user, { preferredLandingPage: c.page }) : done(await put({ preferredLandingPage: c.page }))
+    case "email": {
+      const next = nextEmail(user.email, c)
+      if (next == null) return { unchanged: true }
+      const bad = emailProblem(next)
+      if (bad) return { error: `${next || "(empty)"} is ${bad}` }
+      const o = probe ? await guardedPut(client, user, { email: next }) : done(await put({ email: next }))
+      return o.error ? o : { ...o, detail: `${user.email} → ${next}` }
+    }
     case "resetpin": return done(await request(() => client.productivity.users.resetPin(user.id)))
     case "groups": {
       const now = await fresh()

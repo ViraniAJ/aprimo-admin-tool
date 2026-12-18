@@ -3,7 +3,7 @@ import { Search } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import type { UserChange } from "@/lib/user-admin"
+import { type UserChange, emailProblem, nextEmail } from "@/lib/user-admin"
 
 // The editors behind User Admin's "Landing page", "Groups" and "Rights" buttons: each builds one UserChange, which
 // the page then confirms (with the users it will touch) and runs.
@@ -14,7 +14,7 @@ import type { UserChange } from "@/lib/user-admin"
 //    list domains either, so the ids in use on loaded users are offered, or type one. A revoke with no domain
 //    removes the function in every domain.
 
-export type EditorKind = "landing" | "groups" | "rights"
+export type EditorKind = "landing" | "groups" | "rights" | "email"
 
 /** Where landing page names come from: one of Aprimo's lookup lists (system types), found by name or chosen. */
 export interface LandingInfo {
@@ -63,11 +63,15 @@ function Pick({ items, picked, toggle, placeholder }: { items: Array<[number, st
   )
 }
 
-export function UserEditor({ kind, data, landing, onPickType, userCount, onClose, onSubmit }: { kind: EditorKind | null; data: EditorData; landing: LandingInfo; onPickType: (name: string) => void; userCount: number; onClose: () => void; onSubmit: (c: UserChange) => void }) {
+export function UserEditor({ kind, data, landing, onPickType, userCount, emails, onClose, onSubmit }: { kind: EditorKind | null; data: EditorData; landing: LandingInfo; onPickType: (name: string) => void; userCount: number; /** The ticked users' current emails (a few are previewed). */ emails: string[]; onClose: () => void; onSubmit: (c: UserChange) => void }) {
   const [mode, setMode] = useState<"add" | "remove">("add")
   const [picked, setPicked] = useState<Set<number>>(new Set())
   const [page, setPage] = useState("")
   const [domain, setDomain] = useState("")
+  const [emailMode, setEmailMode] = useState<"replace" | "set">("replace")
+  const [find, setFind] = useState("")
+  const [withText, setWithText] = useState("")
+  const [value, setValue] = useState("")
   const toggle = (id: number) => setPicked((prev) => { const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n })
 
   const groupItems = useMemo(() => Array.from(data.groups.entries()).sort((a, b) => a[1].localeCompare(b[1])), [data.groups])
@@ -80,16 +84,20 @@ export function UserEditor({ kind, data, landing, onPickType, userCount, onClose
   const domainItems = useMemo(() => Array.from(data.domains.entries()).sort((a, b) => b[1] - a[1]), [data.domains])
   const domainId = num(domain)
 
-  function reset() { setMode("add"); setPicked(new Set()); setPage(""); setDomain("") }
+  function reset() { setMode("add"); setPicked(new Set()); setPage(""); setDomain(""); setEmailMode("replace"); setFind(""); setWithText(""); setValue("") }
   function close() { reset(); onClose() }
 
   const pageId = num(page)
-  const ready = kind === "landing" ? pageId != null : kind === "groups" ? picked.size > 0 : kind === "rights" ? picked.size > 0 && (mode === "remove" || domainId != null) : false
+  const emailChange: Extract<UserChange, { kind: "email" }> = emailMode === "set" ? { kind: "email", mode: "set", value } : { kind: "email", mode: "replace", find, with: withText }
+  const emailPreview = emails.slice(0, 4).map((e) => { const n = nextEmail(e, emailChange); return { from: e, to: n, problem: n ? emailProblem(n) : null } })
+  const emailReady = emailMode === "set" ? userCount === 1 && !emailProblem(value) : find.trim() !== "" && emails.some((e) => { const n = nextEmail(e, emailChange); return n != null && !emailProblem(n) })
+  const ready = kind === "email" ? emailReady : kind === "landing" ? pageId != null : kind === "groups" ? picked.size > 0 : kind === "rights" ? picked.size > 0 && (mode === "remove" || domainId != null) : false
 
   function submit() {
     const ids = Array.from(picked)
     const change: UserChange | null =
-      kind === "landing" && pageId != null ? { kind: "landingPage", page: pageId }
+      kind === "email" ? emailChange
+        : kind === "landing" && pageId != null ? { kind: "landingPage", page: pageId }
         : kind === "groups" ? { kind: "groups", add: mode === "add" ? ids : [], remove: mode === "remove" ? ids : [] }
           : kind === "rights" ? { kind: "rights", add: mode === "add" ? ids.map((functionId) => ({ functionId, domainId: domainId! })) : [], remove: mode === "remove" ? ids.map((functionId) => ({ functionId, domainId })) : [] }
             : null
@@ -100,7 +108,7 @@ export function UserEditor({ kind, data, landing, onPickType, userCount, onClose
     <Dialog open={!!kind} onOpenChange={(o) => !o && close()}>
       <DialogContent className="max-w-lg">
         <DialogHeader>
-          <DialogTitle>{kind === "landing" ? "Set the landing page" : kind === "groups" ? "Change groups" : "Change rights"} for {userCount.toLocaleString()} user{userCount === 1 ? "" : "s"}</DialogTitle>
+          <DialogTitle>{kind === "email" ? "Change emails" : kind === "landing" ? "Set the landing page" : kind === "groups" ? "Change groups" : "Change rights"} for {userCount.toLocaleString()} user{userCount === 1 ? "" : "s"}</DialogTitle>
           <DialogDescription asChild>
             <div className="space-y-3 text-sm">
               {(kind === "groups" || kind === "rights") && (
@@ -108,6 +116,44 @@ export function UserEditor({ kind, data, landing, onPickType, userCount, onClose
                   {([["add", kind === "groups" ? "Add to groups" : "Grant rights"], ["remove", kind === "groups" ? "Remove from groups" : "Revoke rights"]] as const).map(([k, l]) => (
                     <button key={k} role="tab" aria-selected={mode === k} onClick={() => setMode(k)} className={`rounded px-3 py-1 transition-colors ${mode === k ? "bg-primary text-primary-foreground" : "hover:bg-muted"}`}>{l}</button>
                   ))}
+                </div>
+              )}
+
+              {kind === "email" && (
+                <div className="flex flex-col gap-2">
+                  <div className="inline-flex self-start rounded-md border border-border p-0.5 text-xs" role="tablist">
+                    {([["replace", "Replace text"], ["set", "Set one address"]] as const).map(([k, l]) => (
+                      <button key={k} role="tab" aria-selected={emailMode === k} onClick={() => setEmailMode(k)} className={`rounded px-3 py-1 transition-colors ${emailMode === k ? "bg-primary text-primary-foreground" : "hover:bg-muted"}`}>{l}</button>
+                    ))}
+                  </div>
+                  {emailMode === "replace" ? (
+                    <>
+                      <p className="text-xs text-muted-foreground">Replaces every occurrence of the text inside each user&apos;s email (case doesn&apos;t matter), for example <span className="font-mono">@old.com</span> with <span className="font-mono">@new.com</span>. Users whose email doesn&apos;t contain it are skipped.</p>
+                      <div className="flex items-center gap-2">
+                        <Input placeholder="Find, e.g. @old.com" value={find} onChange={(e) => setFind(e.target.value)} />
+                        <span className="text-muted-foreground">→</span>
+                        <Input placeholder="Replace with, e.g. @new.com" value={withText} onChange={(e) => setWithText(e.target.value)} />
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <p className="text-xs text-muted-foreground">Sets one exact address. Emails are normally unique, so this is only for a single ticked user{userCount === 1 ? "" : ` (you have ${userCount.toLocaleString()} ticked)`}.</p>
+                      <Input placeholder="name@example.com" value={value} onChange={(e) => setValue(e.target.value)} disabled={userCount !== 1} />
+                      {value.trim() !== "" && emailProblem(value) && <p className="text-xs text-destructive">That is {emailProblem(value)}.</p>}
+                    </>
+                  )}
+                  {(emailMode === "replace" ? find.trim() !== "" : value.trim() !== "") && (
+                    <div className="rounded-md border border-border divide-y divide-border text-xs">
+                      {emailPreview.map((p, i) => (
+                        <div key={i} className="px-3 py-1.5 flex items-center gap-2">
+                          <span className="min-w-0 flex-1 truncate font-mono">{p.from}</span>
+                          <span className="text-muted-foreground">→</span>
+                          <span className={`min-w-0 flex-1 truncate font-mono ${p.problem ? "text-destructive" : p.to ? "" : "text-muted-foreground"}`}>{p.to ? p.to : "unchanged"}{p.problem ? ` (${p.problem})` : ""}</span>
+                        </div>
+                      ))}
+                      {emails.length > emailPreview.length && <div className="px-3 py-1.5 text-muted-foreground">…and {(emails.length - emailPreview.length).toLocaleString()} more ticked</div>}
+                    </div>
+                  )}
                 </div>
               )}
 

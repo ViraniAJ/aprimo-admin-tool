@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react"
-import { Loader2, RefreshCw, Download, UserX, UserCheck, KeyRound, Square, Search, AlertCircle, CheckCircle2, ChevronDown, ChevronUp, RotateCcw, Home, Users, ShieldCheck, Clock } from "lucide-react"
+import { Loader2, RefreshCw, Download, UserX, UserCheck, KeyRound, Square, Search, AlertCircle, CheckCircle2, ChevronDown, ChevronUp, RotateCcw, Home, Users, ShieldCheck, Clock, Mail } from "lucide-react"
 import { toast } from "sonner"
 import { useAprimo } from "@/aprimo"
 import { Button } from "@/components/ui/button"
@@ -11,7 +11,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { downloadText } from "@/lib/rendition-cleanup"
 import { StepMarker, stepCardClass, type StepState } from "@/rendition-cleanup"
-import { type AdminUser, type UserChange, type UserType, USER_TYPE_ORDER, USER_TYPE_LABEL, userTypeOf, userTypeName, loadUsers, loadGroups, loadRightFunctions, loadSystemTypeNames, loadSystemTypeLabels, STANDARD_LANDING, myUserId, runUserChange, describeChange, inverse, daysSince, usersCsv } from "@/lib/user-admin"
+import { type AdminUser, type UserChange, type UserType, USER_TYPE_ORDER, USER_TYPE_LABEL, userTypeOf, userTypeName, loadUsers, loadGroups, loadRightFunctions, loadSystemTypeNames, loadSystemTypeLabels, STANDARD_LANDING, myUserId, runUserChange, describeChange, inverse, daysSince, usersCsv, nextEmail, emailProblem } from "@/lib/user-admin"
 import { UserEditor, type EditorKind, type LandingInfo } from "@/user-admin-editor"
 
 // User Admin: Aprimo users as Marketing Operations keeps them (lib/user-admin.ts).
@@ -33,7 +33,7 @@ const fullName = (u: AdminUser) => [u.firstName, u.lastName].filter(Boolean).joi
 const readOnly = () => !!(window as unknown as { armBridge?: { readOnly?: () => boolean } }).armBridge?.readOnly?.()
 const fmtDate = (iso: string | null) => (iso ? new Date(iso).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : "")
 
-interface Run { change: UserChange; label: string; users: AdminUser[]; done: number; failed: Map<number, string>; ok: Set<number>; unchanged: Set<number>; running: boolean; stopped?: boolean; aborted?: string }
+interface Run { change: UserChange; label: string; users: AdminUser[]; done: number; failed: Map<number, string>; ok: Set<number>; unchanged: Set<number>; detail: Map<number, string>; running: boolean; stopped?: boolean; aborted?: string }
 
 export function UserAdminPage() {
   const { client, isConnected, connection } = useAprimo()
@@ -170,6 +170,7 @@ export function UserAdminPage() {
       case "active": return u.active !== c.active
       case "passwordExpires": return u.passwordExpires !== c.on
       case "landingPage": return u.landingPage !== c.page
+      case "email": { const n = nextEmail(u.email, c); return n != null && !emailProblem(n) }
       default: return true
     }
   }
@@ -180,11 +181,12 @@ export function UserAdminPage() {
     if (readOnly()) { toast.error("Read-only mode is on (Settings): turn it off to change users."); return }
     stopRun.current = false
     const label = describeChange(change, names)
-    const state: Run = { change, label, users: list, done: 0, failed: new Map(), ok: new Set(), unchanged: new Set(), running: true }
+    const state: Run = { change, label, users: list, done: 0, failed: new Map(), ok: new Set(), unchanged: new Set(), detail: new Map(), running: true }
     const publish = () => setRun({ ...state, failed: new Map(state.failed), ok: new Set(state.ok), unchanged: new Set(state.unchanged) })
     publish()
     async function one(u: AdminUser, probe = false) {
       const o = await runUserChange(client!, u, change, probe)
+      if (o.detail) state.detail.set(u.id, o.detail)
       if (o.error) state.failed.set(u.id, o.error)
       else if (o.unchanged) state.unchanged.add(u.id)
       else state.ok.add(u.id)
@@ -374,6 +376,7 @@ export function UserAdminPage() {
               <Button variant="outline" onClick={() => setConfirm({ kind: "passwordExpires", on: true })} disabled={busy || !selectedUsers.some((u) => !u.passwordExpires)}><Clock className="w-4 h-4" /> Passwords expire ({selectedUsers.filter((u) => !u.passwordExpires).length.toLocaleString()})</Button>
               <Button variant="outline" onClick={() => setConfirm({ kind: "passwordExpires", on: false })} disabled={busy || !selectedUsers.some((u) => u.passwordExpires)}><Clock className="w-4 h-4" /> Passwords don&apos;t expire ({selectedUsers.filter((u) => u.passwordExpires).length.toLocaleString()})</Button>
               <Button variant="outline" onClick={openLandingEditor} disabled={busy || !selectedUsers.length}><Home className="w-4 h-4" /> Landing page…</Button>
+              <Button variant="outline" onClick={() => setEditor("email")} disabled={busy || !selectedUsers.length}><Mail className="w-4 h-4" /> Email…</Button>
               <Button variant="outline" onClick={() => setEditor("groups")} disabled={busy || !selectedUsers.length}><Users className="w-4 h-4" /> Groups…</Button>
               <Button variant="outline" onClick={() => setEditor("rights")} disabled={busy || !selectedUsers.length}><ShieldCheck className="w-4 h-4" /> Rights…</Button>
             </div>
@@ -395,7 +398,7 @@ export function UserAdminPage() {
                 )}
                 <div className="flex flex-wrap items-center gap-2">
                   {run.running && <Button size="sm" variant="outline" onClick={() => { stopRun.current = true }}><Square className="w-4 h-4" /> Stop</Button>}
-                  {!run.running && <Button size="sm" variant="outline" onClick={() => exportCsv(run.users, `${run.label} results`, new Map(run.users.map((u) => [u.id, run.ok.has(u.id) ? "done" : run.unchanged.has(u.id) ? "already as wanted" : run.failed.get(u.id) ?? "not run"])))}><Download className="w-4 h-4" /> Export results</Button>}
+                  {!run.running && <Button size="sm" variant="outline" onClick={() => exportCsv(run.users, `${run.label} results`, new Map(run.users.map((u) => [u.id, run.ok.has(u.id) ? (run.detail.get(u.id) ? `done: ${run.detail.get(u.id)}` : "done") : run.unchanged.has(u.id) ? "already as wanted" : run.failed.get(u.id) ?? "not run"])))}><Download className="w-4 h-4" /> Export results</Button>}
                   {!run.running && run.ok.size > 0 && inverse(run.change) && (
                     <Button size="sm" variant="ghost" onClick={() => start(inverse(run.change)!, run.users.filter((u) => run.ok.has(u.id)))}><RotateCcw className="w-4 h-4" /> Undo for these {run.ok.size.toLocaleString()}</Button>
                   )}
@@ -429,7 +432,7 @@ export function UserAdminPage() {
           </DialogContent>
         </Dialog>
 
-        <UserEditor kind={editor} data={editorData} landing={landing} onPickType={pickLandingType} userCount={selectedUsers.length} onClose={() => setEditor(null)} onSubmit={(c) => { setEditor(null); setConfirm(c) }} />
+        <UserEditor kind={editor} data={editorData} landing={landing} onPickType={pickLandingType} userCount={selectedUsers.length} emails={selectedUsers.map((u) => u.email)} onClose={() => setEditor(null)} onSubmit={(c) => { setEditor(null); setConfirm(c) }} />
 
         <Dialog open={!!confirm} onOpenChange={(o) => !o && setConfirm(null)}>
           <DialogContent>
@@ -444,13 +447,33 @@ export function UserAdminPage() {
                     <DialogDescription asChild>
                       <div className="space-y-2 text-sm">
                         <ul className="list-disc pl-5 text-xs">
-                          {list.slice(0, 8).map((u) => <li key={u.id}>{fullName(u)} <span className="text-muted-foreground">({u.loginId}{u.lastLogin ? `, last login ${fmtDate(u.lastLogin)}` : ", never logged in"})</span></li>)}
+                          {list.slice(0, 8).map((u) => confirm.kind === "email"
+                            ? <li key={u.id}>{fullName(u)}: <span className="font-mono">{u.email}</span> → <span className="font-mono">{nextEmail(u.email, confirm)}</span></li>
+                            : <li key={u.id}>{fullName(u)} <span className="text-muted-foreground">({u.loginId}{u.lastLogin ? `, last login ${fmtDate(u.lastLogin)}` : ", never logged in"})</span></li>)}
                           {list.length > 8 && <li className="text-muted-foreground">…and {(list.length - 8).toLocaleString()} more</li>}
                         </ul>
                         {confirm.kind === "active" && !confirm.active && <p className="text-amber-700 dark:text-amber-400">Deactivated users can&apos;t sign in to Aprimo. Their content, assignments and history stay; you can reactivate them here afterwards.</p>}
                         {confirm.kind === "active" && confirm.active && <p>Reactivated users can sign in again with their existing credentials.</p>}
                         {confirm.kind === "resetpin" && <p className="text-amber-700 dark:text-amber-400">This invalidates each user&apos;s current credential: they have to set a new one before they can sign in again. It can&apos;t be undone.</p>}
                         {confirm.kind === "passwordExpires" && <p>{confirm.on ? "Each user's password will expire on Aprimo's usual schedule." : "Each user's password will stop expiring."}</p>}
+                        {confirm.kind === "email" && (() => {
+                          // Emails are normally unique: count addresses that would collide with another user or each other.
+                          const changing = new Set(list.map((u) => u.id))
+                          const seen = new Set<string>()
+                          let clashes = 0
+                          for (const u of list) {
+                            const n = (nextEmail(u.email, confirm) ?? "").toLowerCase()
+                            const other = (users ?? []).some((x) => !changing.has(x.id) && x.email.toLowerCase() === n)
+                            if (other || seen.has(n)) clashes++
+                            seen.add(n)
+                          }
+                          return (
+                            <>
+                              <p>Only the email changes (not the login id). It&apos;s where Aprimo sends this user&apos;s notifications. The previous address isn&apos;t kept here: the results export lists old → new, but there&apos;s no Undo.</p>
+                              {clashes > 0 && <p className="text-amber-700 dark:text-amber-400">{clashes.toLocaleString()} of these addresses are already used by another user or repeat inside this run. Aprimo may refuse them; refused ones are listed as failures.</p>}
+                            </>
+                          )
+                        })()}
                         {confirm.kind === "landingPage" && <p>Each user lands on page {landing.labels.get(confirm.page) ? `"${landing.labels.get(confirm.page)}" (${confirm.page})` : confirm.page} after they sign in. The previous page isn&apos;t kept, so this can&apos;t be undone from here.</p>}
                         {confirm.kind === "groups" && <p className="text-amber-700 dark:text-amber-400">Group membership decides what these users can see and do. Each user is read first, the group list is changed and written back, then read again to check it stuck; the first user goes alone and the run stops if that check fails.</p>}
                         {confirm.kind === "rights" && <p className="text-amber-700 dark:text-amber-400">Rights decide what these users can do in Aprimo. Each user is read first, the change is made to their directly granted rights (rights from groups are untouched) and read back to check it; the first user goes alone and the run stops if that check fails.</p>}
