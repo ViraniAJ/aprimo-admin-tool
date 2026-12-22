@@ -828,11 +828,14 @@ function TagForm({ client, api, environment, total, hasInput, busy, onStart, sug
                 {!fields && !loadError && <div className="text-xs text-muted-foreground px-3 py-4 flex items-center gap-1.5"><Loader2 className="w-3.5 h-3.5 animate-spin" /> Loading fields…</div>}
                 {fields && !shown.length && <div className="text-xs text-muted-foreground px-3 py-4">No field matches. Text, text list and option list fields on records are offered; read-only ones aren&apos;t.</div>}
                 {shown.map((f) => (
-                  <button key={f.id} onClick={() => { setField(f); setOptionId("") }} className="w-full text-left px-3 py-2 hover:bg-muted/60 flex items-center gap-2">
+                  <div key={f.id} className="flex items-center hover:bg-muted/60">
+                  <button onClick={() => { setField(f); setOptionId("") }} className="min-w-0 flex-1 text-left pl-3 pr-2 py-2 flex items-center gap-2">
                     <span className="min-w-0 flex-1"><span className="block text-sm truncate">{f.label}</span><span className="block text-[11px] text-muted-foreground truncate font-mono">{f.name}</span></span>
                     {f.searchable != null && <span className={`text-[10px] shrink-0 rounded px-1.5 py-0.5 border ${f.searchable ? "border-green-600/40 text-green-700 dark:text-green-400" : "border-amber-600/50 text-amber-700 dark:text-amber-400"}`} title={f.searchable ? "Marked searchable in Aprimo" : "Not marked searchable in Aprimo: a search on this field won't find the tagged records until it is"}>{f.searchable ? "searchable" : "not searchable"}</span>}
                     <span className="text-[10px] text-muted-foreground shrink-0">{f.dataType}</span>
                   </button>
+                  <a href={fieldDefinitionUrl(environment, f.name)} target="_blank" rel="noopener noreferrer" className="shrink-0 px-3 py-2 text-muted-foreground hover:text-primary" title={`Open ${f.label} in Aprimo (field definition, where you can tick "Searching on this field is enabled")`} aria-label={`Open ${f.label} in Aprimo`}><ExternalLink className="w-3.5 h-3.5" /></a>
+                  </div>
                 ))}
               </div>
               {loadError && <p className="text-xs text-destructive">{loadError}</p>}
