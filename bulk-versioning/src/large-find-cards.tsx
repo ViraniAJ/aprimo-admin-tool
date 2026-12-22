@@ -123,7 +123,7 @@ export function FindToFileCard(props: {
     setStarting(true)
     try {
       const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")
-      const path = await files.choose(`additional-files-${props.rule.want === "has" ? "have" : "missing"}-${environment}-${stamp}.csv`)
+      const path = await files.choose(`additional-files-${props.rule.want === "has" ? "have" : props.rule.want === "all" ? "all" : "missing"}-${environment}-${stamp}.csv`)
       if (!path) return
       const source = await props.getSource()
       const fresh: FindJob = {

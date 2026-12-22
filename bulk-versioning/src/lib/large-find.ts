@@ -150,7 +150,7 @@ export function matchLines(records: SlimRecord[], rule: FileRule, want: Want): {
   for (const r of records) {
     if (r.error) continue
     const matching = r.files.filter((f) => fileMatches(f, rule))
-    if (want === "has" ? !matching.length : matching.length) continue
+    if (want !== "all" && (want === "has" ? !matching.length : matching.length)) continue
     matched++
     text += csvRow([r.recordId, r.title, r.masterFileName, names(matching), names(r.files)])
   }

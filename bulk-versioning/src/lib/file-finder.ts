@@ -17,7 +17,8 @@ export interface FileRule {
   text: string
 }
 
-export type Want = "has" | "missing"
+/** "all" is every record that could be read, whatever additional files it has: a list you already know needs the action. */
+export type Want = "has" | "missing" | "all"
 
 /**
  * What the finder keeps per record: only what matching, the table and the export need. A full scan result
@@ -59,7 +60,7 @@ export function matchRecords(scans: SlimRecord[], rule: FileRule, want: Want): R
   for (const scan of scans) {
     if (scan.error) continue
     const matching = scan.files.filter((f) => fileMatches(f, rule))
-    if (want === "has" ? matching.length > 0 : matching.length === 0) out.push({ scan, matching })
+    if (want === "all" || (want === "has" ? matching.length > 0 : matching.length === 0)) out.push({ scan, matching: want === "all" ? [] : matching })
   }
   return out
 }

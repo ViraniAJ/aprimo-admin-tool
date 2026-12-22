@@ -46,8 +46,10 @@ export function describeOp(op: MaintenanceOp): string {
 }
 
 export function opActions(op: MaintenanceOp): JobAction[] {
-  // The DAM's job carries the definitions as a JSON list; presetsAsText sends that list as a string instead.
-  if (op.action === "CreatePresetCrops") return [{ action: "CreatePresetCrops", parameters: { presets: op.presetsAsText ? JSON.stringify(op.presets) : op.presets } }]
+  // The DAM's own job stores the definitions as a JSON string (seen in its job record). Sent as a plain list Aprimo accepts the
+  // job but stores an empty list and makes crops of its own choosing, so the string is the default; presetsAsText: false
+  // sends the list form (only tried if Aprimo refuses the string).
+  if (op.action === "CreatePresetCrops") return [{ action: "CreatePresetCrops", parameters: { presets: op.presetsAsText === false ? op.presets : JSON.stringify(op.presets) } }]
   if (op.action === "CreateRenditions") return [{ action: "CreateRenditions", parameters: { presets: op.presets } }]
   const preset: Record<string, string> = { presetType: op.presetType }
   if (op.presetName) preset.presetName = op.presetName
@@ -84,6 +86,21 @@ export async function createBulkJob(api: Api, recordIds: string[], actions: JobA
 export async function readJob(api: Api, id: string, signal?: AbortSignal): Promise<Pick<SubmittedJob, "status" | "failed" | "message">> {
   const j = await apiCall(api, "GET", `maintenancejob/${id}`, { signal })
   return { status: String(j?.status ?? "Pending"), failed: Number(j?.failedTargetsCount ?? 0), message: j?.message ?? null }
+}
+
+/** How many presets Aprimo stored on a job's first action (the list or a JSON string of one); null if it can't be read. */
+export async function storedPresetCount(api: Api, id: string): Promise<number | null> {
+  try {
+    const j = await apiCall(api, "GET", `maintenancejob/${id}`)
+    let p = j?.actions?.[0]?.parameters?.presets as unknown
+    if (typeof p === "string") {
+      const text: string = p
+      try { p = JSON.parse(text) } catch { return text.trim() ? 1 : 0 }
+    }
+    return Array.isArray(p) ? p.length : p == null ? 0 : 1
+  } catch {
+    return null
+  }
 }
 
 /** The first few failure messages of a job. */

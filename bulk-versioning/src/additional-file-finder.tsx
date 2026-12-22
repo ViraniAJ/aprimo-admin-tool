@@ -323,6 +323,7 @@ export function AdditionalFileFinderPage() {
     else parts.push("additional file")
     if (labels.size) parts.push(`labelled ${Array.from(labels).map((l) => `"${l}"`).join(" or ")}`)
     if (text.trim()) parts.push(`with "${text.trim()}" in the label or file name`)
+    if (want === "all") return "are in the list"
     return `${want === "has" ? "have" : "are missing"} a ${parts.join(" ")}`
   }
 
@@ -369,7 +370,7 @@ export function AdditionalFileFinderPage() {
   }
 
   const matchIds = useMemo(() => matches.map((m) => m.scan.recordId.replace(/[-{}]/g, "").toLowerCase()), [matches])
-  const ruleShort = () => `${want === "has" ? "Has" : "Missing"} ${labels.size ? Array.from(labels).join(" or ") : types.size ? Array.from(types).map((t) => TYPE_LABEL[t] ?? t).join(" or ") : "additional file"}`
+  const ruleShort = () => want === "all" ? "All records" : `${want === "has" ? "Has" : "Missing"} ${labels.size ? Array.from(labels).join(" or ") : types.size ? Array.from(types).map((t) => TYPE_LABEL[t] ?? t).join(" or ") : "additional file"}`
   const suggestedTag = `${ruleShort()} · ${new Date().toLocaleDateString("en-CA")}` // YYYY-MM-DD, local
   /** Hands the finished find's file to Bulk Record Actions and opens it. */
   async function openInActions() {
@@ -525,22 +526,24 @@ export function AdditionalFileFinderPage() {
                 <div className="flex flex-col gap-2 px-4 py-3 border-y border-border bg-muted/30 text-xs">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-muted-foreground w-12">Records</span>
-                    {([["has", "That have"], ["missing", "That are missing"]] as const).map(([k, l]) => (
+                    {([["all", "All of them"], ["has", "That have"], ["missing", "That are missing"]] as const).map(([k, l]) => (
                       <button key={k} onClick={() => { setWant(k) }} className={`rounded-full border px-2.5 py-1 transition-colors ${want === k ? "bg-primary text-primary-foreground border-primary" : "bg-card border-border hover:bg-muted"}`}>{l}</button>
                     ))}
-                    <span className="text-muted-foreground ml-1">an additional file matching:</span>
+                    {want === "all" ? <span className="text-muted-foreground ml-1">every record in your list, whatever additional files it has</span> : <span className="text-muted-foreground ml-1">an additional file matching:</span>}
                   </div>
+                  {want !== "all" && (<>
                   <FacetRow label="Type" items={typeFacet.map(([k, n]) => [k, n, TYPE_LABEL[k] ?? k] as const)} active={types} onToggle={(k) => { toggle(types, setTypes, k); setLabels(new Set()) }} onClear={() => { setTypes(new Set()); setLabels(new Set()) }} allLabel="Any type" />
                   <FacetRow label="Label" items={labelFacet.map(([k, n]) => [k, n, k] as const)} active={labels} onToggle={(k) => toggle(labels, setLabels, k)} onClear={() => { setLabels(new Set()) }} allLabel="Any label" />
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-muted-foreground w-12">Contains</span>
                     <Input className="h-7 text-xs max-w-xs" placeholder="Text in the label or file name, e.g. 16x9" value={text} onChange={(e) => { setText(e.target.value) }} />
                   </div>
+                  </>)}
                   {types.size > 0 && !typeFacet.some(([k]) => types.has(k)) && (
                     <p className="text-[11px] text-amber-600">None of the scanned records has a {Array.from(types).map((t) => (TYPE_LABEL[t] ?? t).toLowerCase()).join(" or ")} at all. Crops made from a preset can be recorded as another type (often Custom); pick Any type and filter by label instead.</p>
                   )}
                   <p className="text-[11px] text-muted-foreground">
-                    Showing records that {ruleIsEmpty(rule) ? (want === "has" ? "have any additional file" : "have no additional files at all") : describeRule()}.
+                    Showing records that {want === "all" ? "are in the list" : ruleIsEmpty(rule) ? (want === "has" ? "have any additional file" : "have no additional files at all") : describeRule()}.
                     {unread > 0 && <span className="text-amber-600"> {unread} record{unread === 1 ? "" : "s"} could not be read and {unread === 1 ? "is" : "are"} left out.</span>}
                   </p>
                 </div>
@@ -629,7 +632,7 @@ export function AdditionalFileFinderPage() {
             api={api}
             enabled={!!large && !!scans && !scanning}
             rule={storedRule}
-            ruleLabel={ruleIsEmpty(rule) ? (want === "has" ? "have any additional file" : "have no additional files at all") : describeRule()}
+            ruleLabel={want === "all" ? "are in the list" : ruleIsEmpty(rule) ? (want === "has" ? "have any additional file" : "have no additional files at all") : describeRule()}
             sourceLabel={sourceLabel}
             total={large?.total ?? null}
             getSource={async () => { if (!large) throw new Error("Scan the records first."); return large.source }}

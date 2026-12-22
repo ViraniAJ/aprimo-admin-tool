@@ -20,7 +20,7 @@ import { StepMarker, stepCardClass, type StepState } from "@/rendition-cleanup"
 import { CollectionPicker } from "@/components/collection-picker"
 import { RefreshButton, countNew } from "@/components/refresh-button"
 import { type PresetList, loadRenditionPresets, loadCropPresets, cropDefinition } from "@/lib/presets"
-import { type MaintenanceOp, type SubmittedJob, type PublicLinkPresetType, type JobType, typeNotSupported, JOB_SIZE, createBulkJob, readJob, jobFailures, jobDone, refused, tagActions, opActions, describeOp } from "@/lib/maintenance-jobs"
+import { type MaintenanceOp, type SubmittedJob, type PublicLinkPresetType, type JobType, typeNotSupported, JOB_SIZE, createBulkJob, storedPresetCount, readJob, jobFailures, jobDone, refused, tagActions, opActions, describeOp } from "@/lib/maintenance-jobs"
 
 // Additional Files › Find records, the last step: what to do with the records found.
 //  - Add to a collection: static collections of at most 5,000 records (Aprimo's limit), in numbered parts when
@@ -272,7 +272,7 @@ export function RecordsActions(props: {
     // Nothing sent yet (a new run, or one Aprimo refused): start again from the default job type and preset form.
     if (usesJobs(start) && !asBulk(start).jobs?.length) {
       const b = asBulk(start)
-      start = { ...b, jobType: undefined, triedTypes: [], ...(b.kind === "maintenance" && b.op.action === "CreatePresetCrops" ? { op: { ...b.op, presetsAsText: false } } : {}) } as Job
+      start = { ...b, jobType: undefined, triedTypes: [], ...(b.kind === "maintenance" && b.op.action === "CreatePresetCrops" ? { op: { ...b.op, presetsAsText: true } } : {}) } as Job
     }
     let cur: Job = start
     const save = async (j: Job) => { cur = j; await store(j) }
@@ -312,9 +312,9 @@ export function RecordsActions(props: {
               }
               // Aprimo won't take a bulk tag job (no right to create maintenance jobs, an action it doesn't know):
               // tag one record at a time instead, from the same place in the list.
-              // Crop presets: Aprimo's spec doesn't show their shape; if the list form is refused, try it as text once.
-              if (bj.kind === "maintenance" && bj.op.action === "CreatePresetCrops" && !bj.op.presetsAsText && refused(e) && !typeNotSupported(e) && !bj.jobs?.length) {
-                await save({ ...bj, op: { ...bj.op, presetsAsText: true } })
+              // Crop presets go as a JSON string, as the DAM sends them; if Aprimo refuses that, try the list form once.
+              if (bj.kind === "maintenance" && bj.op.action === "CreatePresetCrops" && bj.op.presetsAsText !== false && refused(e) && !typeNotSupported(e) && !bj.jobs?.length) {
+                await save({ ...bj, op: { ...bj.op, presetsAsText: false } })
                 reader = new IdFileReader(fileSource(blob), cur.read)
                 continue
               }
@@ -328,6 +328,11 @@ export function RecordsActions(props: {
           }
           const jobs = id ? [...(bj.jobs ?? []), { id, count: batch.ids.length, status: "Queued", failed: 0 }] : bj.jobs ?? []
           await save({ ...bj, ...common, jobs, submitted: batch.done })
+          // The first crop job: read it back. If Aprimo kept none of the presets it makes crops of its own choosing, so stop before sending more.
+          if (id && bj.kind === "maintenance" && bj.op.action === "CreatePresetCrops" && !bj.jobs?.length) {
+            const kept = await storedPresetCount(api, id)
+            if (kept === 0) throw new Error("Aprimo stored an empty preset list for the first job, so it created crops of its own choosing. No further jobs were sent. Check that first job's records in the DAM.")
+          }
         } else if (cur.kind === "collection" && filler) {
           const o = batch.ids.length ? await filler.add(batch.ids) : { added: 0, already: 0, failed: 0, errors: [] }
           await save({ ...cur, ...common, finishedAt: batch.done ? Date.now() : undefined, fill: filler.state, added: cur.added + o.added, already: cur.already + o.already, failed: cur.failed + o.failed, errors: [...cur.errors, ...o.errors].slice(0, 20) })
@@ -471,6 +476,24 @@ export function RecordsActions(props: {
 }
 
 // ── Running / finished job ─────────────────────────────────────────────────────
+
+/** Read any maintenance job by its id or its System › Jobs link, e.g. one started in the DAM, to compare with what this tool sends. */
+function JobLookup({ api }: { api: Api }) {
+  const [open, setOpen] = useState(false)
+  const [text, setText] = useState("")
+  const id = (text.match(/[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i)?.[0] ?? "").replace(/-/g, "").toLowerCase()
+  return (
+    <div className="text-xs">
+      <button className="text-muted-foreground underline underline-offset-2 hover:text-foreground" onClick={() => setOpen((v) => !v)}>{open ? "Hide job lookup" : "Look up a job"}</button>
+      {open && (
+        <div className="mt-1 flex flex-col gap-1">
+          <Input className="h-8 text-xs max-w-md" placeholder="Job id or System › Jobs link" value={text} onChange={(e) => setText(e.target.value)} />
+          {id && <div key={id}><JobRecord api={api} id={id} /></div>}
+        </div>
+      )}
+    </div>
+  )
+}
 
 /** What Aprimo stored for a job (its actions and the parameters it was given), to compare with what was meant to be sent. */
 function JobRecord({ api, id }: { api: Api; id: string }) {
@@ -840,6 +863,7 @@ function MaintenanceForm({ client, api, environment, total, hasInput, busy, onSt
           </PresetPicker>
         )}
         <p className="text-[11px] text-muted-foreground">{info.note}</p>
+        <JobLookup api={api} />
       </div>
       <div>
         <Button onClick={() => setConfirm(true)} disabled={!ready}><Wrench className="w-4 h-4" /> {info.label}{total != null ? ` for ${plural(total, "record")}` : ""}</Button>
