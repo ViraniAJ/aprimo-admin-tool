@@ -27,7 +27,8 @@ import { type MaintenanceOp, type SubmittedJob, type PublicLinkPresetType, type 
 //    there are more (lib/collection-parts.ts).
 //  - Tag records: set a value in a field, or add a classification, so one DAM search finds them again, e.g. to run a
 //    maintenance job on them; and remove that tag again (lib/record-tags.ts).
-//  - Run a maintenance job: create preset crops, renditions or public links (or delete public links) on the records.
+//  - There is no "Run a maintenance job" tab: Aprimo's API can't create a chosen crop preset (CreatePresetCrops takes no options,
+//    CropImage needs a pixel region per image), so after tagging, Search in Asset Studio hands the records to the DAM's own actions.
 //  - Export CSV (normal finds only; a large find's file already is one).
 // Tags and maintenance jobs go to Aprimo as bulk maintenance jobs of up to 500 records (lib/maintenance-jobs.ts),
 // which Aprimo runs on its own queue; the card sends them, then follows them to the end. If Aprimo refuses a bulk
@@ -80,7 +81,7 @@ const KEY: Record<Kind, [string, string]> = { collection: ["add", "add-matches"]
 const jobKey = (prefix: string, kind: Kind, env: string, from: "file" | "ids") => `${prefix}.${KEY[kind][from === "file" ? 0 : 1]}:${env}`
 const usesJobs = (j: Job): boolean => j.kind === "maintenance" || (j.kind === "tag" && j.method === "bulk")
 const asBulk = (j: Job) => j as TagJob | MaintJob
-const KINDS: Kind[] = ["collection", "tag", "maintenance"]
+const KINDS: Kind[] = ["collection", "tag"]
 const fileKeyOf = (f: File) => `${f.name}|${f.size}|${f.lastModified}`
 /** A maintenance job's page in the DAM (System › Jobs), e.g. https://ps3.dam.aprimo.com/System/Jobs/~c748761e…. */
 const jobUrl = (environment: string, id: string) => `https://${environment}.dam.aprimo.com/System/Jobs/~${id.replace(/[-{}]/g, "").toLowerCase()}`
@@ -392,7 +393,7 @@ export function RecordsActions(props: {
   if (!props.visible && !anyJob) return null
   const job = tab === "csv" ? null : jobs[tab]
   const step: StepState = props.locked && !anyJob ? "locked" : job?.finishedAt && !job.failed ? "done" : "active"
-  const tabs: Array<[Kind | "csv", string]> = [["collection", "Add to a collection"], ["tag", "Tag records"], ["maintenance", "Run a maintenance job"], ...(props.csv ? [["csv", "Export CSV"] as [Kind | "csv", string]] : [])]
+  const tabs: Array<[Kind | "csv", string]> = [["collection", "Add to a collection"], ["tag", "Tag records"], ...(props.csv ? [["csv", "Export CSV"] as [Kind | "csv", string]] : [])]
   const hasInput = input.kind === "ids" ? input.ids.length > 0 : !!file && typeof fileCount === "object" && !!fileCount?.ids
   const shared = { client, api, environment, total, hasInput: hasInput && !props.locked, busy: !!running, onStart: start }
 
@@ -462,7 +463,6 @@ export function RecordsActions(props: {
         )}
 
         {tab === "collection" && !job && loaded && <CollectionForm {...shared} collections={props.collections} onRefresh={props.onRefreshCollections} ids={input.kind === "ids" ? input.ids : null} />}
-        {tab === "maintenance" && !job && loaded && <MaintenanceForm {...shared} />}
         {tab === "tag" && !job && loaded && <TagForm {...shared} suggested={props.suggestedTag} sampleIds={async () => { const f = freshInput(); return f ? firstIds(f.blob, 25) : [] }} />}
       </CardContent>
     </Card>
@@ -470,24 +470,6 @@ export function RecordsActions(props: {
 }
 
 // ── Running / finished job ─────────────────────────────────────────────────────
-
-/** Read any maintenance job by its id or its System › Jobs link, e.g. one started in the DAM, to compare with what this tool sends. */
-function JobLookup({ api }: { api: Api }) {
-  const [open, setOpen] = useState(false)
-  const [text, setText] = useState("")
-  const id = (text.match(/[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i)?.[0] ?? "").replace(/-/g, "").toLowerCase()
-  return (
-    <div className="text-xs">
-      <button className="text-muted-foreground underline underline-offset-2 hover:text-foreground" onClick={() => setOpen((v) => !v)}>{open ? "Hide job lookup" : "Look up a job"}</button>
-      {open && (
-        <div className="mt-1 flex flex-col gap-1">
-          <Input className="h-8 text-xs max-w-md" placeholder="Job id or System › Jobs link" value={text} onChange={(e) => setText(e.target.value)} />
-          {id && <div key={id}><JobRecord api={api} id={id} /></div>}
-        </div>
-      )}
-    </div>
-  )
-}
 
 /** What Aprimo stored for a job (its actions and the parameters it was given), to compare with what was meant to be sent. */
 function JobRecord({ api, id }: { api: Api; id: string }) {
@@ -618,7 +600,7 @@ function SearchCheck({ api, environment, tag, expected }: { api: Api; environmen
   }
   return (
     <div className="flex flex-col gap-1.5 rounded-md border border-border bg-background/60 px-3 py-2">
-      <div className="text-muted-foreground">Find these records in the DAM with this search, then select all and run the maintenance job:</div>
+      <div className="text-muted-foreground">Find these records in Asset Studio with this search, then select all and run the DAM's own action on them (for example Create crops with presets):</div>
       <div className="flex items-center gap-2">
         <code className="font-mono text-[11px] bg-muted rounded px-1.5 py-0.5 break-all flex-1">{expr}</code>
         <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => navigator.clipboard.writeText(expr).then(() => toast.success("Search copied"))}><Copy className="w-3.5 h-3.5" /> Copy</Button>
@@ -756,167 +738,6 @@ function CollectionForm({ client, environment, total, hasInput, busy, onStart, c
   )
 }
 
-const MAINT_ACTIONS: Array<{ action: MaintenanceOp["action"]; label: string; note: string }> = [
-  { action: "CreatePresetCrops", label: "Create preset crops", note: "Creates only the ticked crop presets on each record, one crop action per preset (Aprimo's own Create preset crops action takes no options and makes its default set, so it isn't used). Presets come from the .downloadOrderPresets setting (cropImage)." },
-  { action: "CreateRenditions", label: "Create renditions", note: "Creates the named renditions, as defined in the .renditionPreset setting (names are case-sensitive)." },
-  { action: "CreatePublicLinks", label: "Create public links", note: "Publishes public (CDN) links for the chosen preset on each record." },
-  { action: "DeletePublicLinks", label: "Delete public links", note: "Removes the records' public links for the chosen preset. Anything already using those URLs stops working." },
-]
-const PRESET_TYPES: Array<[PublicLinkPresetType, string]> = [["All", "All presets"], ["OriginalFile", "Original file"], ["Crop", "A crop preset"], ["Rendition", "A rendition preset"], ["AdaptiveStreaming", "Adaptive streaming"]]
-
-function MaintenanceForm({ client, api, environment, total, hasInput, busy, onStart }: FormProps) {
-  const [action, setAction] = useState<MaintenanceOp["action"]>("CreatePresetCrops")
-  const [presets, setPresets] = useState("")
-  const [picked, setPicked] = useState<Set<string>>(new Set())
-  const [presetType, setPresetType] = useState<PublicLinkPresetType>("All")
-  const [presetName, setPresetName] = useState("")
-  const [confirm, setConfirm] = useState(false)
-  // The tenant's presets, read the first time they're needed.
-  const [renditionList, setRenditionList] = useState<PresetList | null>(null)
-  const [cropList, setCropList] = useState<PresetList | null>(null)
-  const wantRenditions = action === "CreateRenditions" || ((action === "CreatePublicLinks" || action === "DeletePublicLinks") && presetType === "Rendition")
-  const wantCrops = action === "CreatePresetCrops" || ((action === "CreatePublicLinks" || action === "DeletePublicLinks") && presetType === "Crop")
-  const [pickedCrops, setPickedCrops] = useState<Set<string>>(new Set())
-  useEffect(() => { if (wantRenditions && !renditionList && client) loadRenditionPresets(api).then(setRenditionList) }, [wantRenditions, renditionList, client, api])
-  useEffect(() => { if (wantCrops && !cropList && client) loadCropPresets(api).then(setCropList) }, [wantCrops, cropList, client, api])
-  useEffect(() => { setPresetName("") }, [presetType])
-
-  const typed = presets.split(/[,;\n]/).map((x) => x.trim()).filter(Boolean)
-  const names = Array.from(new Set([...picked, ...typed]))
-  const needsName = presetType === "Crop" || presetType === "Rendition"
-  const op: MaintenanceOp | null =
-    action === "CreatePresetCrops" ? ((cropList?.presets ?? []).filter((p) => pickedCrops.has(p.name)).length ? { action, presets: (cropList?.presets ?? []).filter((p) => pickedCrops.has(p.name)).map(cropDefinition) } : null)
-      : action === "CreateRenditions" ? (names.length ? { action, presets: names } : null)
-        : needsName && !presetName.trim() ? null
-          : { action, presetType, ...(needsName ? { presetName: presetName.trim() } : {}) }
-  const ready = !!op && hasInput && !!client && !busy
-  const jobsCount = total != null ? Math.max(1, Math.ceil(total / JOB_SIZE)) : null
-  const info = MAINT_ACTIONS.find((a) => a.action === action)!
-
-  async function go() {
-    setConfirm(false)
-    if (!op) return
-    await onStart((b, input) => ({ ...b, input, kind: "maintenance", op, changed: 0, jobs: [] }))
-  }
-
-  return (
-    <div className="flex flex-col gap-3">
-      <p className="text-xs text-muted-foreground max-w-3xl">Runs one of Aprimo&apos;s maintenance actions on every record, as bulk maintenance jobs of up to {JOB_SIZE.toLocaleString()} records that Aprimo works through on its own queue, the same way the DAM&apos;s bulk actions run. No tagging or selecting in the DAM needed.</p>
-      <div className="flex flex-col gap-1.5 max-w-xl">
-        {MAINT_ACTIONS.map((a) => (
-          <label key={a.action} className="flex items-start gap-2 text-sm cursor-pointer">
-            <input type="radio" name="maint-action" checked={action === a.action} onChange={() => setAction(a.action)} disabled={busy} className="mt-1" />
-            <span>{a.label}</span>
-          </label>
-        ))}
-      </div>
-      <div className="flex flex-col gap-2 max-w-xl">
-        {action === "CreatePresetCrops" && (
-          <PresetPicker
-            list={cropList}
-            what="crop presets"
-            onRefresh={async () => { const l = await loadCropPresets(api); setCropList(l); return countNew((cropList?.presets ?? []).map((p) => ({ id: p.name })), l.presets.map((p) => ({ id: p.name }))) }}
-            disabled={busy}
-            multi
-            picked={pickedCrops}
-            onPick={(name) => setPickedCrops((prev) => { const next = new Set(prev); if (next.has(name)) next.delete(name); else next.add(name); return next })}
-          >
-            {cropList && !cropList.presets.length ? <p className="text-xs text-destructive">Without the tenant&apos;s crop presets this action can&apos;t run: Aprimo needs at least one preset&apos;s definition. Ask an admin for the role on .downloadOrderPresets.</p> : null}
-          </PresetPicker>
-        )}
-        {action === "CreateRenditions" && (
-          <PresetPicker
-            list={renditionList}
-            what="rendition presets"
-            onRefresh={async () => { const l = await loadRenditionPresets(api); setRenditionList(l); return countNew((renditionList?.presets ?? []).map((p) => ({ id: p.name })), l.presets.map((p) => ({ id: p.name }))) }}
-            disabled={busy}
-            multi
-            picked={picked}
-            onPick={(name) => setPicked((prev) => { const next = new Set(prev); if (next.has(name)) next.delete(name); else next.add(name); return next })}
-          >
-            <Input placeholder={renditionList?.presets.length ? "Other preset names, comma-separated (optional)" : "Rendition preset names, comma-separated, e.g. web-large, removeBG"} value={presets} onChange={(e) => setPresets(e.target.value)} disabled={busy} />
-          </PresetPicker>
-        )}
-        {(action === "CreatePublicLinks" || action === "DeletePublicLinks") && (
-          <div className="flex flex-wrap items-center gap-2">
-            <select className="h-9 rounded-md border border-border bg-background px-2 text-sm" value={presetType} onChange={(e) => setPresetType(e.target.value as PublicLinkPresetType)} disabled={busy}>
-              {PRESET_TYPES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-            </select>
-          </div>
-        )}
-        {(action === "CreatePublicLinks" || action === "DeletePublicLinks") && needsName && (
-          <PresetPicker
-            list={presetType === "Crop" ? cropList : renditionList}
-            what={presetType === "Crop" ? "crop presets" : "rendition presets"}
-            onRefresh={async () => { const l = presetType === "Crop" ? await loadCropPresets(api) : await loadRenditionPresets(api); const prev = presetType === "Crop" ? cropList : renditionList; if (presetType === "Crop") setCropList(l); else setRenditionList(l); return countNew((prev?.presets ?? []).map((p) => ({ id: p.name })), l.presets.map((p) => ({ id: p.name }))) }}
-            disabled={busy}
-            picked={new Set(presetName ? [presetName] : [])}
-            onPick={(name) => setPresetName((cur) => (cur === name ? "" : name))}
-          >
-            <Input placeholder={`${presetType} preset name`} value={presetName} onChange={(e) => setPresetName(e.target.value)} disabled={busy} />
-          </PresetPicker>
-        )}
-        <p className="text-[11px] text-muted-foreground">{info.note}</p>
-        <JobLookup api={api} />
-      </div>
-      <div>
-        <Button onClick={() => setConfirm(true)} disabled={!ready}><Wrench className="w-4 h-4" /> {info.label}{total != null ? ` for ${plural(total, "record")}` : ""}</Button>
-      </div>
-      <Dialog open={confirm} onOpenChange={setConfirm}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{op ? describeOp(op) : info.label} for {total != null ? plural(total, "record") : "the records"}?</DialogTitle>
-            <DialogDescription asChild>
-              <div className="space-y-2 text-sm">
-                <p>Sends {jobsCount != null ? plural(jobsCount, "maintenance job") : "maintenance jobs"} of up to {JOB_SIZE.toLocaleString()} records to <span className="font-mono">{environment}</span>. Aprimo runs them on its own queue, alongside other maintenance work; this card follows them to the end, and they also show in Job Log Search. Email notifications for these jobs are off.</p>
-                {action === "DeletePublicLinks" && <p className="text-destructive">Deleted public links can&apos;t be brought back: new ones get new URLs.</p>}
-              </div>
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setConfirm(false)}>Cancel</Button>
-            <Button onClick={go} variant={action === "DeletePublicLinks" ? "destructive" : "default"}><Wrench className="w-4 h-4" /> Yes, send the jobs</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    </div>
-  )
-}
-
-/** The tenant's presets as a list to tick (or pick one from), with a typed fallback (children) below it. */
-function PresetPicker({ list, what, onRefresh, disabled, multi, picked, onPick, children }: {
-  list: PresetList | null; what: string; onRefresh: () => Promise<number>; disabled?: boolean; multi?: boolean
-  picked: Set<string>; onPick: (name: string) => void; children: React.ReactNode
-}) {
-  if (!list) return <p className="text-xs text-muted-foreground flex items-center gap-1.5"><Loader2 className="w-3.5 h-3.5 animate-spin" /> Reading the tenant&apos;s {what}…</p>
-  return (
-    <div className="flex flex-col gap-2">
-      {list.presets.length > 0 && (
-        <>
-          <div className="max-h-56 overflow-y-auto divide-y divide-border rounded-md border border-border">
-            {list.presets.map((p) => (
-              <label key={p.name} className="flex items-center gap-2 px-3 py-1.5 text-sm cursor-pointer hover:bg-muted/60">
-                <input type={multi ? "checkbox" : "radio"} name={multi ? undefined : `preset-${what}`} checked={picked.has(p.name)} onChange={() => onPick(p.name)} disabled={disabled} />
-                <span className="min-w-0 flex-1 truncate">{p.name}</span>
-                {p.detail && <span className="text-[11px] text-muted-foreground truncate max-w-[50%]">{p.detail}</span>}
-              </label>
-            ))}
-          </div>
-        </>
-      )}
-      <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
-        <span className="flex-1">
-          {list.presets.length
-            ? <>{list.presets.length.toLocaleString()} {what} from the <span className="font-mono">{list.source}</span> setting{multi ? "; tick one or more" : ""}.</>
-            : <>Couldn&apos;t list the {what} ({list.error ?? "none found"}); type the names instead, as set up in the tenant.</>}
-        </span>
-        <RefreshButton onRefresh={onRefresh} what={{ one: what.replace(/s$/, ""), many: what }} disabled={disabled} />
-      </div>
-      {children}
-    </div>
-  )
-}
-
 const TYPE_NOTE: Record<string, string> = {
   SingleLineText: "Text: the tag replaces any value already in the field.",
   MultiLineText: "Text: the tag replaces any value already in the field.",
@@ -986,7 +807,7 @@ function TagForm({ client, api, environment, total, hasInput, busy, onStart, sug
 
   return (
     <div className="flex flex-col gap-3">
-      <p className="text-xs text-muted-foreground max-w-3xl">Puts a value in a field (or adds a classification) on every record, so one search in the DAM finds them all again, for example to select them and run a maintenance job such as creating crops, renditions or public links. Use a field set aside for this if you can.</p>
+      <p className="text-xs text-muted-foreground max-w-3xl">Puts a value in a field (or adds a classification) on every record, so one search in the DAM finds them all again, for example to select them in Asset Studio and run the DAM's own Create crops with presets. Use a field set aside for this if you can.</p>
       <div className="inline-flex self-start rounded-md border border-border p-0.5 text-xs" role="tablist">
         {([["field", "A field"], ["classification", "A classification"]] as const).map(([k, l]) => (
           <button key={k} role="tab" aria-selected={kind === k} onClick={() => setKind(k)} disabled={busy} className={`rounded px-3 py-1 transition-colors ${kind === k ? "bg-primary text-primary-foreground" : "hover:bg-muted"}`}>{l}</button>

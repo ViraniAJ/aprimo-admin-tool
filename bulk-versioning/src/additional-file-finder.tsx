@@ -400,7 +400,7 @@ export function AdditionalFileFinderPage() {
       <main className="flex-1 w-full px-6 py-6">
         <div>
           <p className="text-muted-foreground mb-8 max-w-3xl">
-            Find the records that have, or are missing, a particular additional file, such as a specific crop, then add them to collections, tag them, run a maintenance job on them (preset crops, renditions, public links) or export them to CSV. Scan a collection, a search or a list of record ids; their files aren&apos;t changed.
+            Find the records that have, or are missing, a particular additional file, such as a specific crop, then add them to collections, tag them (then run the DAM's own actions, such as Create crops with presets, from a search) or export them to CSV. Scan a collection, a search or a list of record ids; their files aren&apos;t changed.
           </p>
 
           <div className="grid gap-6 lg:grid-cols-2 mb-6">
@@ -608,7 +608,7 @@ export function AdditionalFileFinderPage() {
             <RecordsActions
               n={4}
               title={matches.length ? `Use these ${matches.length.toLocaleString()} records` : "Use these records"}
-              intro={<>Add the matching records to static collections, tag them so one DAM search finds them again, run a maintenance job on them (create preset crops, renditions or public links), or export them to CSV. Nothing is removed from a collection.</>}
+              intro={<>Add the matching records to static collections, tag them so one DAM search finds them again, or export them to CSV. To create crops, tag them, then use Search in Asset Studio and the DAM's own Create crops with presets. Nothing is removed from a collection.</>}
               client={client}
               api={api}
               environment={env}

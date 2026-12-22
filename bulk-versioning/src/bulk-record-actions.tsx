@@ -226,7 +226,7 @@ export function BulkRecordActionsPage() {
     <div className="bg-background flex flex-col">
       <main className="flex-1 w-full px-6 py-6">
         <p className="text-muted-foreground mb-8 max-w-3xl">
-          Choose records (all of them, a search, a classification, a collection, or a file or list of record IDs), then add them to static collections (5,000 each, in parts), tag them so one DAM search finds them again, run a maintenance job on them (preset crops, renditions, public links), or export their IDs. Tags and maintenance jobs run as jobs on Aprimo&apos;s side.
+          Choose records (all of them, a search, a classification, a collection, or a file or list of record IDs), then add them to static collections (5,000 each, in parts), tag them so one DAM search finds them again, or export their IDs. To create crops, tag them, then use Search in Asset Studio and the DAM&apos;s own Create crops with presets. Tags and maintenance jobs run as jobs on Aprimo&apos;s side.
         </p>
 
         <Card className={`mb-6 ${stepCardClass(step1)}`}>
