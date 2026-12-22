@@ -24,9 +24,19 @@ export const typeNotSupported = (e: unknown) => /not supported/i.test(e instance
 
 export type MaintenanceOp =
   /** `presets`: the chosen crop presets' definitions, as the DAM sends them (see presets.ts › cropDefinition). */
-  | { action: "CreatePresetCrops"; presets: Array<Record<string, unknown>>; presetsAsText?: boolean }
+  | { action: "CreatePresetCrops"; presets: Array<Record<string, unknown>>; format?: CropFormat }
   | { action: "CreateRenditions"; presets: string[] }
   | { action: "CreatePublicLinks" | "DeletePublicLinks"; presetType: PublicLinkPresetType; presetName?: string }
+
+/** How the crop presets are put in the job. The DAM stores them as a JSON string of definitions, but the REST API has kept an
+ *  empty list for both a list of definitions and that string, so the other shapes can be tried (one record, read back). */
+export type CropFormat = "names" | "camel" | "string" | "objects"
+export const CROP_FORMATS: Array<[CropFormat, string]> = [
+  ["names", "List of preset names"],
+  ["camel", "Definitions with lowercase keys"],
+  ["string", "Definitions as a JSON string"],
+  ["objects", "List of definitions"],
+]
 
 export type PublicLinkPresetType = "All" | "OriginalFile" | "Crop" | "Rendition" | "AdaptiveStreaming"
 
@@ -46,10 +56,15 @@ export function describeOp(op: MaintenanceOp): string {
 }
 
 export function opActions(op: MaintenanceOp): JobAction[] {
-  // The DAM's own job stores the definitions as a JSON string (seen in its job record). Sent as a plain list Aprimo accepts the
-  // job but stores an empty list and makes crops of its own choosing, so the string is the default; presetsAsText: false
-  // sends the list form (only tried if Aprimo refuses the string).
-  if (op.action === "CreatePresetCrops") return [{ action: "CreatePresetCrops", parameters: { presets: op.presetsAsText === false ? op.presets : JSON.stringify(op.presets) } }]
+  if (op.action === "CreatePresetCrops") {
+    const lower = (o: Record<string, unknown>) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k.charAt(0).toLowerCase() + k.slice(1), v]))
+    const presets: unknown =
+      op.format === "string" ? JSON.stringify(op.presets)
+        : op.format === "objects" ? op.presets
+          : op.format === "camel" ? op.presets.map(lower)
+            : op.presets.map((p) => String(p.Name))
+    return [{ action: "CreatePresetCrops", parameters: { presets } }]
+  }
   if (op.action === "CreateRenditions") return [{ action: "CreateRenditions", parameters: { presets: op.presets } }]
   const preset: Record<string, string> = { presetType: op.presetType }
   if (op.presetName) preset.presetName = op.presetName
