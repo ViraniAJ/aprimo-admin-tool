@@ -7,14 +7,14 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Progress } from "@/components/ui/progress"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { toast } from "sonner"
-import { type Api, type LanguageInfo, loadLanguages } from "@/lib/metadata-export"
+import { type Api, type LanguageInfo, loadLanguages, apiCall } from "@/lib/metadata-export"
 import type { CollectionInfo } from "@/lib/rendition-cleanup"
 import { jobStore } from "@/lib/job-store"
 import { countSource } from "@/lib/large-find"
 import { type IdReadState, IdFileReader, fileSource, startIdRead, countIdsInFile } from "@/lib/id-file-reader"
 import { lookupCollection, collectionUrl } from "@/lib/file-finder"
 import { type FillState, type FillBase, COLLECTION_MAX, ADD_BATCH, CollectionFiller, newFill, describePlan, collectionIds, partName } from "@/lib/collection-parts"
-import { type TagField, type TagSpec, type TagMode, TAG_BATCH, loadTagFields, tagBatch, describeTag, tagSearch, sampleExisting } from "@/lib/record-tags"
+import { type TagField, type TagSpec, type TagMode, TAG_BATCH, loadTagFields, tagBatch, describeTag, tagSearch, assetStudioSearchUrl, sampleExisting } from "@/lib/record-tags"
 import { useClassificationSource } from "@/components/classification-source"
 import { StepMarker, stepCardClass, type StepState } from "@/rendition-cleanup"
 import { CollectionPicker } from "@/components/collection-picker"
@@ -472,6 +472,37 @@ export function RecordsActions(props: {
 
 // ── Running / finished job ─────────────────────────────────────────────────────
 
+/** What Aprimo stored for a job (its actions and the parameters it was given), to compare with what was meant to be sent. */
+function JobRecord({ api, id }: { api: Api; id: string }) {
+  const [text, setText] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  async function show() {
+    if (text != null) { setText(null); return }
+    setBusy(true)
+    try {
+      const j = await apiCall(api, "GET", `maintenancejob/${id}`)
+      const { _links, _embedded, ...rest } = (j ?? {}) as Record<string, unknown>
+      void _links; void _embedded
+      setText(JSON.stringify(rest, null, 2))
+    } catch (e) {
+      setText(`Couldn't read the job: ${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <>
+      <button className="ml-2 text-muted-foreground underline underline-offset-2 hover:text-foreground" onClick={show} disabled={busy}>{busy ? "Reading…" : text != null ? "Hide what Aprimo recorded" : "What Aprimo recorded"}</button>
+      {text != null && (
+        <div className="mt-1 flex flex-col gap-1">
+          <pre className="max-h-64 overflow-auto rounded-md border border-border bg-muted/40 p-2 text-[11px] leading-snug whitespace-pre-wrap">{text}</pre>
+          <button className="self-start text-muted-foreground underline underline-offset-2 hover:text-foreground" onClick={() => navigator.clipboard.writeText(text).then(() => toast.success("Copied"))}>Copy</button>
+        </div>
+      )}
+    </>
+  )
+}
+
 function JobPanel({ job, running, perMin, canResume, error, api, onPause, onResume, onClear, onRemoveTag }: {
   job: Job; running: boolean; perMin: number; canResume: boolean; error: string | null; api: Api
   onPause: () => void; onResume: () => void; onClear: () => void; onRemoveTag?: () => void
@@ -529,6 +560,7 @@ function JobPanel({ job, running, perMin, canResume, error, api, onPause, onResu
               <li key={x.id} className={x.failed ? "text-destructive" : ""}>
                 Job {i + 1}: {plural(x.count, "record")} · {x.status}{x.failed ? ` · ${x.failed.toLocaleString()} failed` : ""}{" "}
                 <a href={jobUrl(job.environment, x.id)} target="_blank" rel="noopener noreferrer" className="font-mono underline underline-offset-2 hover:text-foreground" title="Open the job in Aprimo (System › Jobs)">{x.id}<ExternalLink className="inline w-3 h-3 ml-0.5 -mt-0.5" /></a>
+                {job.kind === "maintenance" && <JobRecord api={api} id={x.id} />}
               </li>
             ))}
           </ul>
@@ -544,7 +576,7 @@ function JobPanel({ job, running, perMin, canResume, error, api, onPause, onResu
           ))}
         </ul>
       )}
-      {job.kind === "tag" && finished && job.mode === "add" && job.changed + job.unchanged > 0 && <SearchCheck api={api} tag={job.tag} expected={job.changed + job.unchanged} />}
+      {job.kind === "tag" && finished && job.mode === "add" && job.changed + job.unchanged > 0 && <SearchCheck api={api} environment={job.environment} tag={job.tag} expected={job.changed + job.unchanged} />}
       {job.errors.length > 0 && <details className="text-destructive"><summary className="cursor-pointer">Failures{job.failed > job.errors.length ? ` (first ${job.errors.length})` : ""}</summary><ul className="list-disc pl-4">{job.errors.map((e, i) => <li key={i}>{e}</li>)}</ul></details>}
       {error && <p className="text-destructive">{error}</p>}
       <div className="flex flex-wrap items-center gap-2">
@@ -560,7 +592,7 @@ function JobPanel({ job, running, perMin, canResume, error, api, onPause, onResu
 }
 
 /** The DAM search for a tag, with a button that runs it and compares the count. */
-function SearchCheck({ api, tag, expected }: { api: Api; tag: TagSpec; expected: number }) {
+function SearchCheck({ api, environment, tag, expected }: { api: Api; environment: string; tag: TagSpec; expected: number }) {
   const expr = tagSearch(tag)
   const [state, setState] = useState<{ count?: number; error?: string; checking?: boolean }>({})
   async function check() {
@@ -573,6 +605,7 @@ function SearchCheck({ api, tag, expected }: { api: Api; tag: TagSpec; expected:
       <div className="flex items-center gap-2">
         <code className="font-mono text-[11px] bg-muted rounded px-1.5 py-0.5 break-all flex-1">{expr}</code>
         <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => navigator.clipboard.writeText(expr).then(() => toast.success("Search copied"))}><Copy className="w-3.5 h-3.5" /> Copy</Button>
+        <Button size="sm" variant="outline" className="h-7 text-xs" asChild><a href={assetStudioSearchUrl(environment, expr)} target="_blank" rel="noopener noreferrer" title="Open this search in Asset Studio"><ExternalLink className="w-3.5 h-3.5" /> Open in Asset Studio</a></Button>
         <Button size="sm" variant="outline" className="h-7 text-xs" onClick={check} disabled={state.checking}>{state.checking ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />} Check the count</Button>
       </div>
       {state.count != null && (
@@ -965,6 +998,7 @@ function TagForm({ client, api, environment, total, hasInput, busy, onStart, sug
                 {shown.map((f) => (
                   <button key={f.id} onClick={() => { setField(f); setOptionId("") }} className="w-full text-left px-3 py-2 hover:bg-muted/60 flex items-center gap-2">
                     <span className="min-w-0 flex-1"><span className="block text-sm truncate">{f.label}</span><span className="block text-[11px] text-muted-foreground truncate font-mono">{f.name}</span></span>
+                    {f.searchable != null && <span className={`text-[10px] shrink-0 rounded px-1.5 py-0.5 border ${f.searchable ? "border-green-600/40 text-green-700 dark:text-green-400" : "border-amber-600/50 text-amber-700 dark:text-amber-400"}`} title={f.searchable ? "Marked searchable in Aprimo" : "Not marked searchable in Aprimo: a search on this field won't find the tagged records until it is"}>{f.searchable ? "searchable" : "not searchable"}</span>}
                     <span className="text-[10px] text-muted-foreground shrink-0">{f.dataType}</span>
                   </button>
                 ))}
@@ -978,6 +1012,8 @@ function TagForm({ client, api, environment, total, hasInput, busy, onStart, sug
               {field.options.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
             </select>
           )}
+          {field?.searchable === false && <p className="text-xs text-amber-700 dark:text-amber-400">This field isn&apos;t marked searchable in Aprimo, so the DAM search for the tagged records won&apos;t find them. Mark it searchable first (or pick another field) if you plan to select them in a search.</p>}
+          {fields && fields.length > 0 && fields.every((f) => f.searchable == null) && !field && <p className="text-xs text-muted-foreground">Aprimo&apos;s field list doesn&apos;t say which fields are searchable, so none is marked here.</p>}
           {field && field.dataType !== "OptionList" && <Input placeholder="Tag value" value={value} onChange={(e) => setValue(e.target.value)} disabled={busy} />}
           {field?.localized && (
             <label className="flex items-center gap-2 text-xs">Language

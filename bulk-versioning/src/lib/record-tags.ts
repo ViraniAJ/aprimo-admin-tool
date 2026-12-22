@@ -33,6 +33,8 @@ export interface TagField {
   /** Field values are per language ("Multiple") rather than one value for all ("Single"). */
   localized: boolean
   options: Array<{ id: string; name: string; label: string }>
+  /** Whether the field is marked searchable in Aprimo; null when the field definition doesn't say. */
+  searchable: boolean | null
 }
 
 export type TagSpec =
@@ -42,6 +44,12 @@ export type TagSpec =
 export type TagMode = "add" | "remove"
 
 /** The fields a tag can go in, sorted by label. */
+/** Aprimo's field definition flags searchability under one of a few names; null when none is present. */
+function searchableOf(raw: Record<string, unknown>): boolean | null {
+  for (const k of ["isSearchable", "searchable", "isIndexed", "indexed", "includeInSearch"]) if (typeof raw[k] === "boolean") return raw[k] as boolean
+  return null
+}
+
 export async function loadTagFields(client: AprimoClient): Promise<TagField[]> {
   const out: TagField[] = []
   for await (const page of client.fieldDefinitions.getPaged({ pageSize: 500 })) {
@@ -55,6 +63,7 @@ export async function loadTagFields(client: AprimoClient): Promise<TagField[]> {
         id: nid(raw.id), name: String(raw.name ?? ""), label: String(raw.label || raw.name || ""), dataType: dataType as TagFieldType,
         multi: raw.acceptMultipleOptions === true, localized: raw.languageMode === "Multiple",
         options: items.map((i) => ({ id: nid(i.id), name: i.name, label: i.label || i.name })),
+        searchable: searchableOf(raw),
       })
     }
   }
@@ -67,6 +76,9 @@ export function describeTag(t: TagSpec): string {
   if (t.field.dataType === "OptionList") return `${t.field.label} = ${t.field.options.find((o) => o.id === t.optionId)?.label ?? t.value}`
   return `${t.field.label} = "${t.value}"`
 }
+
+/** Asset Studio's results page for a search expression (not the content workspace): select all there, then run a maintenance job. */
+export const assetStudioSearchUrl = (environment: string, expression: string) => `https://${environment}.dam.aprimo.com/Assets/Records/?defaultSearch=${encodeURIComponent(`expr: ${expression}`)}`
 
 /** The DAM search that finds the tagged records. */
 export function tagSearch(t: TagSpec): string {
