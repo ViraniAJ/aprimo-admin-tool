@@ -14,7 +14,7 @@ import { countSource } from "@/lib/large-find"
 import { type IdReadState, IdFileReader, fileSource, startIdRead, countIdsInFile } from "@/lib/id-file-reader"
 import { lookupCollection, collectionUrl } from "@/lib/file-finder"
 import { type FillState, type FillBase, COLLECTION_MAX, ADD_BATCH, CollectionFiller, newFill, describePlan, collectionIds, partName } from "@/lib/collection-parts"
-import { type TagField, type TagSpec, type TagMode, TAG_BATCH, loadTagFields, tagBatch, describeTag, tagSearch, assetStudioSearchUrl, sampleExisting } from "@/lib/record-tags"
+import { type TagField, type TagSpec, type TagMode, TAG_BATCH, loadTagFields, tagBatch, describeTag, tagSearch, assetStudioSearch, assetStudioSearchUrl, sampleExisting } from "@/lib/record-tags"
 import { useClassificationSource } from "@/components/classification-source"
 import { StepMarker, stepCardClass, type StepState } from "@/rendition-cleanup"
 import { CollectionPicker } from "@/components/collection-picker"
@@ -622,7 +622,7 @@ function SearchCheck({ api, environment, tag, expected }: { api: Api; environmen
       <div className="flex items-center gap-2">
         <code className="font-mono text-[11px] bg-muted rounded px-1.5 py-0.5 break-all flex-1">{expr}</code>
         <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => navigator.clipboard.writeText(expr).then(() => toast.success("Search copied"))}><Copy className="w-3.5 h-3.5" /> Copy</Button>
-        <Button size="sm" variant="outline" className="h-7 text-xs" asChild><a href={assetStudioSearchUrl(environment, expr)} target="_blank" rel="noopener noreferrer" title="Open this search in Asset Studio"><ExternalLink className="w-3.5 h-3.5" /> Open in Asset Studio</a></Button>
+        <Button size="sm" variant="outline" className="h-7 text-xs" asChild><a href={assetStudioSearchUrl(environment, assetStudioSearch(tag))} target="_blank" rel="noopener noreferrer" title="Run this search in Asset Studio, where you can select all the results"><ExternalLink className="w-3.5 h-3.5" /> Search in Asset Studio</a></Button>
         <Button size="sm" variant="outline" className="h-7 text-xs" onClick={check} disabled={state.checking}>{state.checking ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />} Check the count</Button>
       </div>
       {state.count != null && (

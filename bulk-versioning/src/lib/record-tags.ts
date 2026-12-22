@@ -88,6 +88,14 @@ export function tagSearch(t: TagSpec): string {
   return `${t.field.name} = ${q(t.value)}`
 }
 
+/** The same search as Asset Studio wants it: its search names a field by its label (the Core API's names it by name; Asset Studio answers "the specified field does not exist" to a name that differs from the label). The label is quoted because a space in it otherwise breaks the search. */
+export function assetStudioSearch(t: TagSpec): string {
+  if (t.kind === "classification") return tagSearch(t)
+  const q = (s: string) => `'${s.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`
+  if (t.field.dataType === "OptionList") return `${q(t.field.label)} = ${q(t.field.options.find((o) => o.id === t.optionId)?.label ?? t.value)}`
+  return `${q(t.field.label)} = ${q(t.value)}`
+}
+
 /** One field's values in one language, from a record read with select-record-fields. */
 interface Current { text: string; list: string[] }
 type RawField = { id?: string; fieldName?: string; localizedValues?: Array<{ languageId?: string; value?: unknown; values?: unknown[] }> }
