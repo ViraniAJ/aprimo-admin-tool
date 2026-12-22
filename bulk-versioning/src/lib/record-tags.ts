@@ -78,6 +78,8 @@ export function describeTag(t: TagSpec): string {
 }
 
 /** Asset Studio's results page for a search expression (not the content workspace): select all there, then run a maintenance job. */
+/** The field's settings page in Aprimo, where "Searching on this field is enabled" is ticked. */
+export const fieldDefinitionUrl = (environment: string, fieldName: string) => `https://${environment}.dam.aprimo.com/System/FieldDefinitions/${encodeURIComponent(fieldName)}`
 export const assetStudioSearchUrl = (environment: string, expression: string) => `https://${environment}.dam.aprimo.com/Assets/Records/?defaultSearch=${encodeURIComponent(`expr: ${expression}`)}`
 
 /** The DAM search that finds the tagged records. */

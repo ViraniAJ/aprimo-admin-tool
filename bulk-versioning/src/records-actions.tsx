@@ -10,11 +10,10 @@ import { toast } from "sonner"
 import { type Api, type LanguageInfo, loadLanguages, apiCall } from "@/lib/metadata-export"
 import type { CollectionInfo } from "@/lib/rendition-cleanup"
 import { jobStore } from "@/lib/job-store"
-import { countSource } from "@/lib/large-find"
 import { type IdReadState, IdFileReader, fileSource, startIdRead, countIdsInFile } from "@/lib/id-file-reader"
 import { lookupCollection, collectionUrl } from "@/lib/file-finder"
 import { type FillState, type FillBase, COLLECTION_MAX, ADD_BATCH, CollectionFiller, newFill, describePlan, collectionIds, partName } from "@/lib/collection-parts"
-import { type TagField, type TagSpec, type TagMode, TAG_BATCH, loadTagFields, tagBatch, describeTag, tagSearch, assetStudioSearch, assetStudioSearchUrl, sampleExisting } from "@/lib/record-tags"
+import { type TagField, type TagSpec, type TagMode, TAG_BATCH, loadTagFields, tagBatch, describeTag, tagSearch, assetStudioSearch, assetStudioSearchUrl, fieldDefinitionUrl, sampleExisting } from "@/lib/record-tags"
 import { useClassificationSource } from "@/components/classification-source"
 import { StepMarker, stepCardClass, type StepState } from "@/rendition-cleanup"
 import { CollectionPicker } from "@/components/collection-picker"
@@ -575,7 +574,7 @@ function JobPanel({ job, running, perMin, canResume, error, api, onPause, onResu
           ))}
         </ul>
       )}
-      {job.kind === "tag" && finished && job.mode === "add" && job.changed + job.unchanged > 0 && <SearchCheck api={api} environment={job.environment} tag={job.tag} expected={job.changed + job.unchanged} />}
+      {job.kind === "tag" && finished && job.mode === "add" && job.changed + job.unchanged > 0 && <SearchCheck environment={job.environment} tag={job.tag} />}
       {job.errors.length > 0 && <details className="text-destructive"><summary className="cursor-pointer">Failures{job.failed > job.errors.length ? ` (first ${job.errors.length})` : ""}</summary><ul className="list-disc pl-4">{job.errors.map((e, i) => <li key={i}>{e}</li>)}</ul></details>}
       {error && <p className="text-destructive">{error}</p>}
       <div className="flex flex-wrap items-center gap-2">
@@ -590,14 +589,9 @@ function JobPanel({ job, running, perMin, canResume, error, api, onPause, onResu
   )
 }
 
-/** The DAM search for a tag, with a button that runs it and compares the count. */
-function SearchCheck({ api, environment, tag, expected }: { api: Api; environment: string; tag: TagSpec; expected: number }) {
+/** The DAM search for a tag, with a button that opens it in Asset Studio. */
+function SearchCheck({ environment, tag }: { environment: string; tag: TagSpec }) {
   const expr = tagSearch(tag)
-  const [state, setState] = useState<{ count?: number; error?: string; checking?: boolean }>({})
-  async function check() {
-    setState({ checking: true })
-    try { setState({ count: await countSource(api, { kind: "search", expression: expr }) }) } catch (e) { setState({ error: e instanceof Error ? e.message : String(e) }) }
-  }
   return (
     <div className="flex flex-col gap-1.5 rounded-md border border-border bg-background/60 px-3 py-2">
       <div className="text-muted-foreground">Find these records in Asset Studio with this search, then select all and run the DAM's own action on them (for example Create crops with presets):</div>
@@ -605,14 +599,13 @@ function SearchCheck({ api, environment, tag, expected }: { api: Api; environmen
         <code className="font-mono text-[11px] bg-muted rounded px-1.5 py-0.5 break-all flex-1">{expr}</code>
         <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => navigator.clipboard.writeText(expr).then(() => toast.success("Search copied"))}><Copy className="w-3.5 h-3.5" /> Copy</Button>
         <Button size="sm" variant="outline" className="h-7 text-xs" asChild><a href={assetStudioSearchUrl(environment, assetStudioSearch(tag))} target="_blank" rel="noopener noreferrer" title="Run this search in Asset Studio, where you can select all the results"><ExternalLink className="w-3.5 h-3.5" /> Search in Asset Studio</a></Button>
-        <Button size="sm" variant="outline" className="h-7 text-xs" onClick={check} disabled={state.checking}>{state.checking ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />} Check the count</Button>
       </div>
-      {state.count != null && (
-        state.count >= expected
-          ? <span className="text-green-600">The search finds {plural(state.count, "record")}{state.count > expected ? ` (${(state.count - expected).toLocaleString()} more than this run tagged: other records had the tag already)` : ", the same as this run tagged"}.</span>
-          : <span className="text-amber-600">The search finds {plural(state.count, "record")} so far, of the {expected.toLocaleString()} tagged. The search index can take a few minutes to catch up; check again shortly.</span>
+      {tag.kind === "field" && (
+        <div className="text-xs text-muted-foreground">
+          The field must have &quot;Searching on this field is enabled&quot; ticked in Aprimo, or this search won&apos;t find the tagged records.{" "}
+          <a className="text-primary underline" href={fieldDefinitionUrl(environment, tag.field.name)} target="_blank" rel="noopener noreferrer">Open {tag.field.label} in Aprimo</a> to check or tick it.
+        </div>
       )}
-      {state.error && <span className="text-destructive">The search failed: {state.error}. The field may not be searchable this way; search for it in the DAM instead.</span>}
     </div>
   )
 }
@@ -851,7 +844,7 @@ function TagForm({ client, api, environment, total, hasInput, busy, onStart, sug
               {field.options.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
             </select>
           )}
-          {field?.searchable === false && <p className="text-xs text-amber-700 dark:text-amber-400">This field isn&apos;t marked searchable in Aprimo, so the DAM search for the tagged records won&apos;t find them. Mark it searchable first (or pick another field) if you plan to select them in a search.</p>}
+          {field && field.searchable !== true && <p className="text-xs text-amber-700 dark:text-amber-400">{field.searchable === false ? "This field isn't marked searchable in Aprimo, so the DAM search for the tagged records won't find them." : "The field must be marked searchable in Aprimo for the DAM search to find the tagged records."} <a className="underline" href={fieldDefinitionUrl(environment, field.name)} target="_blank" rel="noopener noreferrer">Open {field.label} in Aprimo</a> and tick &quot;Searching on this field is enabled&quot;.</p>}
           {fields && fields.length > 0 && fields.every((f) => f.searchable == null) && !field && <p className="text-xs text-muted-foreground">Aprimo&apos;s field list doesn&apos;t say which fields are searchable, so none is marked here.</p>}
           {field && field.dataType !== "OptionList" && <Input placeholder="Tag value" value={value} onChange={(e) => setValue(e.target.value)} disabled={busy} />}
           {field?.localized && (
