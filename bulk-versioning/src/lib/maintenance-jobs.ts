@@ -24,19 +24,9 @@ export const typeNotSupported = (e: unknown) => /not supported/i.test(e instance
 
 export type MaintenanceOp =
   /** `presets`: the chosen crop presets' definitions, as the DAM sends them (see presets.ts › cropDefinition). */
-  | { action: "CreatePresetCrops"; presets: Array<Record<string, unknown>>; format?: CropFormat }
+  | { action: "CreatePresetCrops"; presets: Array<Record<string, unknown>> }
   | { action: "CreateRenditions"; presets: string[] }
   | { action: "CreatePublicLinks" | "DeletePublicLinks"; presetType: PublicLinkPresetType; presetName?: string }
-
-/** How the crop presets are put in the job. The DAM stores them as a JSON string of definitions, but the REST API has kept an
- *  empty list for both a list of definitions and that string, so the other shapes can be tried (one record, read back). */
-export type CropFormat = "names" | "camel" | "string" | "objects"
-export const CROP_FORMATS: Array<[CropFormat, string]> = [
-  ["names", "List of preset names"],
-  ["camel", "Definitions with lowercase keys"],
-  ["string", "Definitions as a JSON string"],
-  ["objects", "List of definitions"],
-]
 
 export type PublicLinkPresetType = "All" | "OriginalFile" | "Crop" | "Rendition" | "AdaptiveStreaming"
 
@@ -56,15 +46,9 @@ export function describeOp(op: MaintenanceOp): string {
 }
 
 export function opActions(op: MaintenanceOp): JobAction[] {
-  if (op.action === "CreatePresetCrops") {
-    const lower = (o: Record<string, unknown>) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k.charAt(0).toLowerCase() + k.slice(1), v]))
-    const presets: unknown =
-      op.format === "string" ? JSON.stringify(op.presets)
-        : op.format === "objects" ? op.presets
-          : op.format === "camel" ? op.presets.map(lower)
-            : op.presets.map((p) => String(p.Name))
-    return [{ action: "CreatePresetCrops", parameters: { presets } }]
-  }
+  // Aprimo's own CreatePresetCrops action "takes no parameters" (its API spec): it ignores any list and makes the tenant's default set
+  // of crops. To make just the ticked presets, one CropImage action per preset is sent: it takes the name of a crop preset.
+  if (op.action === "CreatePresetCrops") return op.presets.map((p) => ({ action: "CropImage", parameters: { preset: String(p.Name), name: String(p.Name) } }))
   if (op.action === "CreateRenditions") return [{ action: "CreateRenditions", parameters: { presets: op.presets } }]
   const preset: Record<string, string> = { presetType: op.presetType }
   if (op.presetName) preset.presetName = op.presetName
@@ -103,16 +87,12 @@ export async function readJob(api: Api, id: string, signal?: AbortSignal): Promi
   return { status: String(j?.status ?? "Pending"), failed: Number(j?.failedTargetsCount ?? 0), message: j?.message ?? null }
 }
 
-/** How many presets Aprimo stored on a job's first action (the list or a JSON string of one); null if it can't be read. */
+/** How many crop presets Aprimo kept on a job: the CropImage actions that carry a preset (0 when the job has none, null if it can't be read). */
 export async function storedPresetCount(api: Api, id: string): Promise<number | null> {
   try {
     const j = await apiCall(api, "GET", `maintenancejob/${id}`)
-    let p = j?.actions?.[0]?.parameters?.presets as unknown
-    if (typeof p === "string") {
-      const text: string = p
-      try { p = JSON.parse(text) } catch { return text.trim() ? 1 : 0 }
-    }
-    return Array.isArray(p) ? p.length : p == null ? 0 : 1
+    const actions = (Array.isArray(j?.actions) ? j.actions : []) as Array<{ action?: string; parameters?: Record<string, unknown> }>
+    return actions.filter((a) => a.action === "CropImage" && typeof a.parameters?.preset === "string" && a.parameters.preset).length
   } catch {
     return null
   }

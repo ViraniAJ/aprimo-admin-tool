@@ -20,7 +20,7 @@ import { StepMarker, stepCardClass, type StepState } from "@/rendition-cleanup"
 import { CollectionPicker } from "@/components/collection-picker"
 import { RefreshButton, countNew } from "@/components/refresh-button"
 import { type PresetList, loadRenditionPresets, loadCropPresets, cropDefinition } from "@/lib/presets"
-import { type MaintenanceOp, type SubmittedJob, type PublicLinkPresetType, type JobType, typeNotSupported, JOB_SIZE, createBulkJob, storedPresetCount, CROP_FORMATS, type CropFormat, readJob, jobFailures, jobDone, refused, tagActions, opActions, describeOp } from "@/lib/maintenance-jobs"
+import { type MaintenanceOp, type SubmittedJob, type PublicLinkPresetType, type JobType, typeNotSupported, JOB_SIZE, createBulkJob, storedPresetCount, readJob, jobFailures, jobDone, refused, tagActions, opActions, describeOp } from "@/lib/maintenance-jobs"
 
 // Additional Files › Find records, the last step: what to do with the records found.
 //  - Add to a collection: static collections of at most 5,000 records (Aprimo's limit), in numbered parts when
@@ -325,7 +325,7 @@ export function RecordsActions(props: {
           // The first crop job: read it back. If Aprimo kept none of the presets it makes crops of its own choosing, so stop before sending more.
           if (id && bj.kind === "maintenance" && bj.op.action === "CreatePresetCrops" && !bj.jobs?.length) {
             const kept = await storedPresetCount(api, id)
-            if (kept === 0) throw new Error("Aprimo stored an empty preset list for the first job, so it created crops of its own choosing. No further jobs were sent. Check that first job's records in the DAM.")
+            if (kept === 0) throw new Error("Aprimo kept none of the chosen crop presets on the first job. No further jobs were sent. Check that first job's records in the DAM.")
           }
         } else if (cur.kind === "collection" && filler) {
           const o = batch.ids.length ? await filler.add(batch.ids) : { added: 0, already: 0, failed: 0, errors: [] }
@@ -757,7 +757,7 @@ function CollectionForm({ client, environment, total, hasInput, busy, onStart, c
 }
 
 const MAINT_ACTIONS: Array<{ action: MaintenanceOp["action"]; label: string; note: string }> = [
-  { action: "CreatePresetCrops", label: "Create preset crops", note: "Creates the ticked crop presets on each record's master file, as the DAM's Create crops with presets does. Presets come from the .downloadOrderPresets setting (cropImage)." },
+  { action: "CreatePresetCrops", label: "Create preset crops", note: "Creates only the ticked crop presets on each record, one crop action per preset (Aprimo's own Create preset crops action takes no options and makes its default set, so it isn't used). Presets come from the .downloadOrderPresets setting (cropImage)." },
   { action: "CreateRenditions", label: "Create renditions", note: "Creates the named renditions, as defined in the .renditionPreset setting (names are case-sensitive)." },
   { action: "CreatePublicLinks", label: "Create public links", note: "Publishes public (CDN) links for the chosen preset on each record." },
   { action: "DeletePublicLinks", label: "Delete public links", note: "Removes the records' public links for the chosen preset. Anything already using those URLs stops working." },
@@ -776,8 +776,6 @@ function MaintenanceForm({ client, api, environment, total, hasInput, busy, onSt
   const [cropList, setCropList] = useState<PresetList | null>(null)
   const wantRenditions = action === "CreateRenditions" || ((action === "CreatePublicLinks" || action === "DeletePublicLinks") && presetType === "Rendition")
   const wantCrops = action === "CreatePresetCrops" || ((action === "CreatePublicLinks" || action === "DeletePublicLinks") && presetType === "Crop")
-  const [cropFormat, setCropFormatState] = useState<CropFormat>(() => (CROP_FORMATS.find(([k]) => k === localStorage.getItem("ab.cropFormat"))?.[0] ?? "names"))
-  const setCropFormat = (f: CropFormat) => { setCropFormatState(f); localStorage.setItem("ab.cropFormat", f) }
   const [pickedCrops, setPickedCrops] = useState<Set<string>>(new Set())
   useEffect(() => { if (wantRenditions && !renditionList && client) loadRenditionPresets(api).then(setRenditionList) }, [wantRenditions, renditionList, client, api])
   useEffect(() => { if (wantCrops && !cropList && client) loadCropPresets(api).then(setCropList) }, [wantCrops, cropList, client, api])
@@ -787,7 +785,7 @@ function MaintenanceForm({ client, api, environment, total, hasInput, busy, onSt
   const names = Array.from(new Set([...picked, ...typed]))
   const needsName = presetType === "Crop" || presetType === "Rendition"
   const op: MaintenanceOp | null =
-    action === "CreatePresetCrops" ? ((cropList?.presets ?? []).filter((p) => pickedCrops.has(p.name)).length ? { action, format: cropFormat, presets: (cropList?.presets ?? []).filter((p) => pickedCrops.has(p.name)).map(cropDefinition) } : null)
+    action === "CreatePresetCrops" ? ((cropList?.presets ?? []).filter((p) => pickedCrops.has(p.name)).length ? { action, presets: (cropList?.presets ?? []).filter((p) => pickedCrops.has(p.name)).map(cropDefinition) } : null)
       : action === "CreateRenditions" ? (names.length ? { action, presets: names } : null)
         : needsName && !presetName.trim() ? null
           : { action, presetType, ...(needsName ? { presetName: presetName.trim() } : {}) }
@@ -859,14 +857,6 @@ function MaintenanceForm({ client, api, environment, total, hasInput, busy, onSt
           </PresetPicker>
         )}
         <p className="text-[11px] text-muted-foreground">{info.note}</p>
-        {action === "CreatePresetCrops" && (
-          <label className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">How the presets are sent to Aprimo
-            <select className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground" value={cropFormat} onChange={(e) => setCropFormat(e.target.value as CropFormat)} disabled={busy}>
-              {CROP_FORMATS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
-            </select>
-            <span>Aprimo has been keeping an empty list for the definitions. If a run stops saying it stored none, try another on one record.</span>
-          </label>
-        )}
         <JobLookup api={api} />
       </div>
       <div>
